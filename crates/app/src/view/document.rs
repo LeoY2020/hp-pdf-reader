@@ -9,7 +9,7 @@
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
-use pdfcore::{scale_bucket, PageSize, ScrollLayout};
+use pdfcore::{scale_bucket, PageSize, RectPt, ScrollLayout};
 
 use crate::gpu::{Rect, TextureHandle};
 use crate::ui::theme::Color;
@@ -256,9 +256,22 @@ impl DocumentView {
         self.current_page
     }
 
+    /// 页面可视区（DIP，已扣除右侧滚动条占位）。
+    pub fn viewport(&self) -> Rect {
+        self.viewport
+    }
+
     /// 缩放百分比（100% = 96 DPI 下的 1 pt）。
     pub fn zoom_percent(&self) -> f32 {
         self.zoom / DIP_PER_PT * 100.0
+    }
+
+    /// 适应宽度可用的页面宽度（DIP）：内容区宽度扣除左右各 24dip 留白。
+    ///
+    /// 侧栏与 16dip 滚动条带由调用方从内容区宽度里扣掉后再传进 [`Self::set_viewport`]，
+    /// 所以这里只需要再让出页面两侧的留白，保证 FitWidth 时页面严格不超出内容区。
+    pub fn available_width(&self) -> f32 {
+        (self.viewport.w - MARGIN * 2.0).max(1.0)
     }
 
     /// 内容总高度（DIP）。
@@ -394,6 +407,59 @@ impl DocumentView {
             PageAlign::Center => top - (self.viewport.h - height) * 0.5,
         };
         y.clamp(0.0, self.max_scroll())
+    }
+
+    /// 把某页页内纵坐标（pt）滚动到可视区中部（搜索结果跳转用）。
+    pub fn scroll_page_point_to_center(&mut self, page: usize, y_pt: f32) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let page = page.min(self.pages.len() - 1);
+        let content_y = (self.origins[page] + y_pt) * self.zoom;
+        self.target_y = (content_y - self.viewport.h * 0.5).clamp(0.0, self.max_scroll());
+        if (self.target_y - self.scroll_y).abs() < 1.0 {
+            self.scroll_y = self.target_y;
+        }
+    }
+
+    // ---------------------------------------------------------------- 几何映射
+
+    /// 把窗口坐标 (DIP) 映射到页内坐标 (pt)；超出页面时按页面边界裁剪。
+    pub fn window_to_page_pt(&self, page: usize, x: f32, y: f32) -> (f32, f32) {
+        let Some(size) = self.pages.get(page).copied() else {
+            return (0.0, 0.0);
+        };
+        let rect = self.page_rect(page);
+        let zoom = self.zoom.max(1e-4);
+        (
+            ((x - rect.x) / zoom).clamp(0.0, size.width),
+            ((y - rect.y) / zoom).clamp(0.0, size.height),
+        )
+    }
+
+    /// 页内矩形（pt）→ 窗口矩形（DIP）。
+    pub fn page_point_rect(&self, page: usize, rect: RectPt) -> Rect {
+        if page >= self.pages.len() {
+            return Rect::default();
+        }
+        let page_rect = self.page_rect(page);
+        Rect::new(
+            page_rect.x + rect.x * self.zoom,
+            page_rect.y + rect.y * self.zoom,
+            rect.w * self.zoom,
+            rect.h * self.zoom,
+        )
+    }
+
+    /// 窗口坐标 (DIP) 命中的页面（只认页面矩形内部）。
+    pub fn page_at_window(&self, x: f32, y: f32) -> Option<usize> {
+        for index in 0..self.pages.len() {
+            let rect = self.page_rect(index);
+            if x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom() {
+                return Some(index);
+            }
+        }
+        None
     }
 
     // ---------------------------------------------------------------- 请求调度
@@ -604,7 +670,7 @@ impl DocumentView {
     // ---------------------------------------------------------------- 内部工具
 
     /// 第 `index` 页在窗口坐标系中的矩形（DIP）。
-    fn page_rect(&self, index: usize) -> Rect {
+    pub fn page_rect(&self, index: usize) -> Rect {
         let page = self.pages[index];
         let width = page.width * self.zoom;
         let height = page.height * self.zoom;
@@ -639,7 +705,7 @@ impl DocumentView {
     }
 
     fn apply_fit_mode(&mut self) {
-        let avail_w = (self.viewport.w - MARGIN * 2.0).max(80.0);
+        let avail_w = self.available_width();
         let avail_h = (self.viewport.h - MARGIN * 2.0).max(80.0);
         let zoom = match self.zoom_mode {
             ZoomMode::FitWidth => avail_w / self.max_width.max(1.0),
@@ -847,5 +913,96 @@ mod tests {
         // 更模糊的结果不被采用，直接释放
         let freed = view.on_page_texture(0, TextureHandle::test(3), 300);
         assert_eq!(freed, Some(TextureHandle::test(3)));
+    }
+
+    /// 页面矩形必须完整落在「内容区 − 2×24dip 留白」内（FitWidth 不允许右侧被裁切）。
+    #[test]
+    fn fit_width_keeps_page_inside_content_area() {
+        // 各种内容区宽度：侧栏展开 / 收起、窗口缩放都只是改变这个宽度。
+        for width in [240.0_f32, 480.0, 804.0, 1000.0, 1280.0, 2000.0] {
+            let mut view = DocumentView::new();
+            let mut stale = view.set_pages(&pages());
+            stale.clear();
+            let viewport = Rect::new(180.0, 80.0, width, 700.0);
+            view.set_viewport(viewport, 1.0);
+            view.update(1.0 / 60.0, Instant::now());
+
+            let rect = view.page_rect(0);
+            assert!(
+                rect.right() <= viewport.right() - MARGIN + 0.5,
+                "内容区 {width}：页面右边缘 {} 超出 {}",
+                rect.right(),
+                viewport.right() - MARGIN
+            );
+            assert!(
+                rect.x >= viewport.x + MARGIN - 0.5,
+                "内容区 {width}：页面左边缘 {} 小于 {}",
+                rect.x,
+                viewport.x + MARGIN
+            );
+        }
+    }
+
+    /// 侧栏展开（内容区变窄）→ 立即重算缩放，且视口中心的阅读位置不跳。
+    #[test]
+    fn viewport_shrink_refits_and_keeps_vertical_anchor() {
+        let mut view = view();
+        view.jump_to_page(2, PageAlign::Top);
+        view.update(1.0 / 60.0, Instant::now());
+        let before_zoom = view.zoom;
+        let center_before = (view.scroll_y + view.viewport.h * 0.5) / view.zoom;
+
+        // 侧栏展开：内容区变窄、起点右移
+        let narrow = Rect::new(180.0, 80.0, 1000.0 - 196.0, 700.0);
+        view.set_viewport(narrow, 1.0);
+        view.update(1.0 / 60.0, Instant::now());
+
+        assert!(view.zoom < before_zoom, "适应宽度后缩放应变小");
+        let rect = view.page_rect(0);
+        assert!(rect.right() <= narrow.right() - MARGIN + 0.5);
+        let center_after = (view.scroll_y + view.viewport.h * 0.5) / view.zoom;
+        assert!(
+            (center_before - center_after).abs() < 1.0,
+            "滚动锚点跳动：{center_before} vs {center_after}"
+        );
+    }
+
+    /// 窗口坐标 ↔ 页内坐标的映射必须与页面矩形一致。
+    #[test]
+    fn window_and_page_coordinates_round_trip() {
+        let view = view();
+        let rect = view.page_rect(1);
+        // 页面左上角 + 10pt / 20pt 处
+        let x = rect.x + 10.0 * view.zoom;
+        let y = rect.y + 20.0 * view.zoom;
+        assert_eq!(view.page_at_window(x, y), Some(1));
+        let (px, py) = view.window_to_page_pt(1, x, y);
+        assert!((px - 10.0).abs() < 0.01, "{px}");
+        assert!((py - 20.0).abs() < 0.01, "{py}");
+        // 页内矩形反向映射
+        let back = view.page_point_rect(1, RectPt::new(10.0, 20.0, 100.0, 12.0));
+        assert!((back.x - x).abs() < 0.01);
+        assert!((back.w - 100.0 * view.zoom).abs() < 0.01);
+        // 页面之间的间隙不属于任何页
+        assert_eq!(view.page_at_window(rect.x + 5.0, rect.bottom() + 2.0), None);
+    }
+
+    /// 搜索结果跳转：命中点应落在可视区中部附近。
+    #[test]
+    fn scroll_page_point_to_center_puts_hit_mid_viewport() {
+        let mut view = view();
+        view.scroll_page_point_to_center(3, 400.0);
+        let now = Instant::now();
+        // 动画推进到目标位置
+        for _ in 0..100 {
+            view.update(1.0 / 60.0, now);
+        }
+        let content_y = (view.origins[3] + 400.0) * view.zoom;
+        let window_y = content_y - view.scroll_y;
+        assert!(
+            (window_y - view.viewport.h * 0.5).abs() < 1.0,
+            "命中点 {window_y} 不在中部 {}",
+            view.viewport.h * 0.5
+        );
     }
 }

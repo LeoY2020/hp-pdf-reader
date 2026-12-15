@@ -217,8 +217,11 @@ pub struct ShapeRenderer {
     quad: wgpu::Buffer,
     rect_instances: InstanceBuffer,
     shadow_instances: InstanceBuffer,
+    overlay_instances: InstanceBuffer,
     rects: Vec<RectInstance>,
     shadows: Vec<ShadowInstance>,
+    /// 叠加层矩形：在页面位图之上、文字之下（选区 / 搜索高亮）。
+    overlay: Vec<RectInstance>,
 }
 
 impl ShapeRenderer {
@@ -273,8 +276,10 @@ impl ShapeRenderer {
             quad,
             rect_instances: InstanceBuffer::new(),
             shadow_instances: InstanceBuffer::new(),
+            overlay_instances: InstanceBuffer::new(),
             rects: Vec::new(),
             shadows: Vec::new(),
+            overlay: Vec::new(),
         }
     }
 
@@ -333,6 +338,7 @@ impl ShapeRenderer {
     pub fn begin(&mut self) {
         self.rects.clear();
         self.shadows.clear();
+        self.overlay.clear();
     }
 
     /// 压入一个（已按需要扩展的）阴影实例。
@@ -343,6 +349,11 @@ impl ShapeRenderer {
     /// 压入一个矩形实例。
     pub fn push_rect(&mut self, instance: RectInstance) {
         self.rects.push(instance);
+    }
+
+    /// 压入一个叠加层矩形实例（绘制在页面位图之上）。
+    pub fn push_overlay(&mut self, instance: RectInstance) {
+        self.overlay.push(instance);
     }
 
     /// 上传实例数据（有变化时才写缓冲）。
@@ -360,6 +371,13 @@ impl ShapeRenderer {
             bytemuck::cast_slice(&self.shadows),
             std::mem::size_of::<ShadowInstance>(),
             "shapes shadow instances",
+        );
+        self.overlay_instances.upload(
+            device,
+            queue,
+            bytemuck::cast_slice(&self.overlay),
+            std::mem::size_of::<RectInstance>(),
+            "shapes overlay instances",
         );
     }
 
@@ -384,5 +402,20 @@ impl ShapeRenderer {
             pass.set_vertex_buffer(1, buffer.slice(..));
             pass.draw(0..6, 0..self.rect_instances.len() as u32);
         }
+    }
+
+    /// 绘制叠加层矩形；调用方需要在图片之后、文字之前调用。
+    pub fn render_overlay(&self, pass: &mut wgpu::RenderPass<'_>, screen: &ScreenUniform) {
+        let (Some(buffer), true) = (
+            self.overlay_instances.buffer(),
+            self.overlay_instances.len() > 0,
+        ) else {
+            return;
+        };
+        pass.set_bind_group(0, screen.bind_group(), &[]);
+        pass.set_pipeline(&self.rect_pipeline);
+        pass.set_vertex_buffer(0, self.quad.slice(..));
+        pass.set_vertex_buffer(1, buffer.slice(..));
+        pass.draw(0..6, 0..self.overlay_instances.len() as u32);
     }
 }

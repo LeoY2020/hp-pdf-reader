@@ -24,6 +24,10 @@ pub struct StatusBarState<'a> {
     pub zoom_percent: f32,
     /// 最近一次渲染耗时（毫秒，仅 --stats 时显示）。
     pub render_ms: Option<f32>,
+    /// 搜索命中计数：(当前序号 1 起（0 表示无命中），总数)。
+    pub search: Option<(usize, usize)>,
+    /// 短暂提示（例如「已复制」）。
+    pub notice: Option<&'a str>,
 }
 
 /// 绘制状态栏。`rect` 为 DIP。
@@ -56,6 +60,14 @@ pub fn show(ui: &mut UiContext, rect: Rect, state: &StatusBarState<'_>) {
     if let Some(ms) = state.render_ms {
         draw_right(ui, &format!("{ms:.0} ms"), theme.text_secondary);
     }
+    // 搜索命中：排在最右侧，原有页码信息保持不动。
+    if let Some((current, total)) = state.search {
+        draw_right(
+            ui,
+            &format!("第 {current} 个命中 / 共 {total} 个"),
+            theme.accent,
+        );
+    }
     if state.page_count > 0 {
         draw_right(
             ui,
@@ -67,6 +79,9 @@ pub fn show(ui: &mut UiContext, rect: Rect, state: &StatusBarState<'_>) {
             &format!("第 {} 页 / 共 {} 页", state.page + 1, state.page_count),
             theme.text_secondary,
         );
+    }
+    if let Some(notice) = state.notice {
+        draw_right(ui, notice, theme.accent);
     }
 
     // 左侧文件名（过长省略）。

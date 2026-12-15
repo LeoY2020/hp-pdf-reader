@@ -195,6 +195,33 @@ impl Renderer {
         });
     }
 
+    /// 叠加层矩形：绘制在页面位图之上、所有文字之下（文本选区 / 搜索高亮）。
+    pub fn draw_overlay_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        self.draw_overlay_rect_with_border(rect, radius, color, 0.0, Color::TRANSPARENT);
+    }
+
+    /// 叠加层矩形 + 描边（当前搜索命中使用强调色描边）。
+    pub fn draw_overlay_rect_with_border(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        color: Color,
+        border_width: f32,
+        border_color: Color,
+    ) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
+            return;
+        }
+        self.shapes.push_overlay(RectInstance {
+            rect: [rect.x, rect.y, rect.w, rect.h],
+            radii: [radius; 4],
+            color: color.linear(),
+            border: [border_width, 0.0, 0.0, 0.0],
+            border_color: border_color.linear(),
+            shadow: [0.0; 4],
+        });
+    }
+
     /// 纹理四边形，`uv` 为 (u0, v0, u1, v1)。
     #[allow(clippy::too_many_arguments)]
     pub fn draw_image(
@@ -305,6 +332,8 @@ impl Renderer {
             });
             self.shapes.render(&mut pass, &self.screen);
             self.images.render(&mut pass, &self.screen, &self.textures);
+            // 叠加层：选区 / 搜索高亮必须压在页面位图之上、文字之下。
+            self.shapes.render_overlay(&mut pass, &self.screen);
             self.text.render(&mut pass);
         }
 

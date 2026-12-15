@@ -399,6 +399,16 @@ impl TextBox {
         &self.text
     }
 
+    /// 清空内容并复位光标。
+    pub fn clear(&mut self) {
+        if self.text.is_empty() && self.cursor == 0 {
+            return;
+        }
+        self.text.clear();
+        self.cursor = 0;
+        self.edited = true;
+    }
+
     pub fn is_focused(&self) -> bool {
         self.focused
     }

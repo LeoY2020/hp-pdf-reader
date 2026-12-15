@@ -20,9 +20,12 @@ use crate::gpu::{Align, GpuContext, Rect, Renderer, TextureHandle};
 use crate::ui::commandbar::{self, CommandBar, CommandBarAction, CommandBarState};
 use crate::ui::statusbar::{self, StatusBarState};
 use crate::ui::theme::{Color, Theme};
-use crate::ui::widgets::{info_bar, Button, InputState, Severity, UiContext};
+use crate::ui::widgets::{info_bar, intersect, Button, InputState, Severity, UiContext};
 use crate::view::document::{DocumentView, PageAlign, ZoomMode, SCROLLBAR_INSET};
+use crate::view::search::Search;
+use crate::view::selection::Selection;
 use crate::view::sidebar::Sidebar;
+use crate::view::text::TextLayer;
 use crate::win::{self, TitlebarCommand, TitlebarHit, WindowShell};
 
 /// worker 线程数。
@@ -37,6 +40,16 @@ const BIG_PAGE_PIXELS: u64 = 6_000_000;
 const MAX_QUEUED_EVENTS: usize = 64;
 /// 内容区四周留白（DIP），用于空状态与提示条。
 const CONTENT_MARGIN: f32 = 24.0;
+/// 每帧最多发出的文本层请求数（避免挤占可见页的渲染任务）。
+const MAX_TEXT_REQUESTS_PER_FRAME: usize = 4;
+/// 状态栏短暂提示的显示时长。
+const NOTICE_DURATION: Duration = Duration::from_millis(1600);
+/// 搜索命中高亮色（全部命中，半透明黄）。
+const HIT_COLOR: u32 = 0x40FF_D24A;
+/// 当前搜索命中填充色（更强的黄）。
+const HIT_CURRENT_COLOR: u32 = 0x80FF_B900;
+/// 文本选区不透明度（强调色 30%）。
+const SELECTION_ALPHA: u8 = 0x4D;
 
 /// 启动事件循环。
 pub fn run() -> Result<()> {
@@ -129,6 +142,16 @@ struct App {
     open_button: Button,
     input: InputState,
     modifiers: ModifiersState,
+    /// 各页文本层缓存（选择 / 搜索共用）。
+    texts: TextLayer,
+    /// 文本选择状态。
+    selection: Selection,
+    /// 全文搜索状态。
+    search: Search,
+    /// 剪贴板（懒初始化，避免启动时就占用系统剪贴板）。
+    clipboard: Option<arboard::Clipboard>,
+    /// 状态栏短暂提示（文本、开始时刻）。
+    notice: Option<(String, Instant)>,
     /// 中键拖动时上一次光标 y（DIP）。
     drag_y: Option<f32>,
     start: Instant,
@@ -160,6 +183,11 @@ impl App {
             open_button: Button::new("打开 PDF"),
             input: InputState::default(),
             modifiers: ModifiersState::default(),
+            texts: TextLayer::new(),
+            selection: Selection::new(),
+            search: Search::new(),
+            clipboard: None,
+            notice: None,
             drag_y: None,
             start: now,
             last_frame: now,
@@ -224,6 +252,11 @@ impl App {
         let stale = self.sidebar.set_pages(&info.pages);
         self.release(stale);
         self.events.clear();
+        // 换文档：文本层、选区与搜索结果全部失效。
+        self.texts.clear();
+        self.selection.clear();
+        self.search.clear();
+        self.notice = None;
         self.doc = Some(DocState {
             engine,
             path,
@@ -346,9 +379,17 @@ impl App {
                         renderer.textures_mut().remove(stale);
                     }
                 }
-                Event::TextExtracted { .. } => {}
+                Event::TextExtracted { page, text } => {
+                    // 文本到达：缓存后让搜索按需重算（幂等）。
+                    self.texts.on_ready(page, text);
+                    self.search.invalidate();
+                }
                 Event::Failed { page, message } => {
                     log::error!("渲染失败（page={page:?}）：{message}");
+                    // 若该页正好有在飞的文本请求，说明是文本提取失败：标记后不再重试。
+                    if let Some(page) = page {
+                        self.texts.on_failed(page, now);
+                    }
                     self.error = Some(message);
                 }
             }
@@ -401,6 +442,178 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------------- 文本：选择 / 搜索
+
+    /// 请求某页文本层（已经请求过或已就绪时什么也不做）。
+    fn request_page_text(&mut self, page: usize) {
+        let planned = self.texts.plan(std::iter::once(page), Instant::now(), 1);
+        if planned.is_empty() {
+            return;
+        }
+        if let Some(doc) = &self.doc {
+            for page in planned {
+                doc.engine.request_text(page);
+            }
+        }
+    }
+
+    /// 搜索时遍历全文档请求文本（每帧限量，避免挤占可见页渲染）。
+    fn request_search_texts(&mut self, now: Instant) {
+        if !self.search.wants_texts() {
+            return;
+        }
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let pages: Vec<usize> = (0..doc.engine.page_count()).collect();
+        let planned = self
+            .texts
+            .plan(pages.into_iter(), now, MAX_TEXT_REQUESTS_PER_FRAME);
+        for page in planned {
+            doc.engine.request_text(page);
+        }
+    }
+
+    /// 同步搜索框文本 → 防抖 → 重算命中；命中变化时滚动到当前命中。
+    fn update_search(&mut self, now: Instant) {
+        let query = self.commandbar.search_text().to_owned();
+        self.search.set_query(&query, now);
+        self.request_search_texts(now);
+        let Some(doc) = &self.doc else {
+            return;
+        };
+        let page_count = doc.engine.page_count();
+        if self.search.poll(now, page_count, &self.texts) && self.search.current_hit().is_some() {
+            self.jump_to_current_hit();
+        }
+    }
+
+    /// 滚动到当前命中（位于可视区中部）。
+    fn jump_to_current_hit(&mut self) {
+        let Some(hit) = self.search.current_hit() else {
+            return;
+        };
+        let (page, y) = (hit.page, hit.mid_y());
+        self.view.scroll_page_point_to_center(page, y);
+        self.request_redraw();
+    }
+
+    /// 切换搜索命中（正为下一个）并跳转。
+    fn step_search(&mut self, dir: i32) {
+        if self.search.step(dir) {
+            self.jump_to_current_hit();
+        }
+        self.request_redraw();
+    }
+
+    /// 关闭搜索：清空查询词与高亮。
+    fn close_search(&mut self) {
+        self.commandbar.search_clear();
+        self.commandbar.blur_search();
+        self.search.clear();
+        self.request_redraw();
+    }
+
+    /// 左键按下：命中页面则开始文本选择（文本未就绪时先请求，本次按下忽略）。
+    fn press_selection(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        let cursor = self.cursor_dip();
+        let viewport = self.view.viewport();
+        if cursor.0 < viewport.x
+            || cursor.0 >= viewport.right()
+            || cursor.1 < viewport.y
+            || cursor.1 >= viewport.bottom()
+        {
+            // 内容区之外（命令栏 / 侧栏 / 状态栏）不参与文本选择。
+            return;
+        }
+        let Some(page) = self.view.page_at_window(cursor.0, cursor.1) else {
+            // 点在页间留白：清除选区。
+            self.selection.clear();
+            self.request_redraw();
+            return;
+        };
+        self.request_page_text(page);
+        let Some(text) = self.texts.get(page).cloned() else {
+            return;
+        };
+        let (x, y) = self.view.window_to_page_pt(page, cursor.0, cursor.1);
+        self.selection.press(page, &text, x, y, Instant::now());
+        self.request_redraw();
+    }
+
+    /// 左键拖动：更新选区终点。
+    fn drag_selection(&mut self) {
+        let Some(page) = self.selection.drag_page() else {
+            return;
+        };
+        let Some(text) = self.texts.get(page).cloned() else {
+            return;
+        };
+        let cursor = self.cursor_dip();
+        let (x, y) = self.view.window_to_page_pt(page, cursor.0, cursor.1);
+        self.selection.drag(&text, x, y);
+        self.request_redraw();
+    }
+
+    /// Ctrl+A：全选当前页。
+    fn select_all_page(&mut self) {
+        let page = self.view.current_page();
+        self.request_page_text(page);
+        let Some(text) = self.texts.get(page).cloned() else {
+            return;
+        };
+        self.selection.select_all(page, &text);
+        self.request_redraw();
+    }
+
+    /// Ctrl+C：复制选区；没有选区时复制当前页全文。
+    fn copy_selection(&mut self) {
+        let page = self.view.current_page();
+        let mut content = self.selection.text(&self.texts).unwrap_or_default();
+        if content.is_empty() {
+            if let Some(text) = self.texts.get(page) {
+                content = text.text_in(0, text.len());
+            }
+        }
+        if content.is_empty() {
+            // 文本层还没到：先请求，就绪后再复制即可。
+            self.request_page_text(page);
+            return;
+        }
+        self.set_clipboard(content);
+    }
+
+    /// 写入剪贴板，并在状态栏给一个短暂提示。
+    fn set_clipboard(&mut self, content: String) {
+        if self.clipboard.is_none() {
+            match arboard::Clipboard::new() {
+                Ok(clipboard) => self.clipboard = Some(clipboard),
+                Err(err) => {
+                    log::warn!("初始化剪贴板失败：{err}");
+                    self.notice = Some(("复制失败".to_owned(), Instant::now()));
+                    return;
+                }
+            }
+        }
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return;
+        };
+        match clipboard.set_text(content) {
+            Ok(()) => {
+                log::info!("已复制选区文本");
+                self.notice = Some(("已复制".to_owned(), Instant::now()));
+            }
+            Err(err) => {
+                log::warn!("写入剪贴板失败：{err}");
+                self.notice = Some(("复制失败".to_owned(), Instant::now()));
+            }
+        }
+        self.request_redraw();
+    }
+
     fn redraw(&mut self) {
         let started = Instant::now();
         let now = Instant::now();
@@ -448,6 +661,15 @@ impl App {
 
         // 4) 请求纹理。
         self.request_textures(now);
+
+        // 4.5) 文本层：搜索防抖、命中重算与按需请求。
+        self.update_search(now);
+        let search_hits = self.search.counter();
+        let notice = self
+            .notice
+            .as_ref()
+            .filter(|(_, at)| now.saturating_duration_since(*at) < NOTICE_DURATION)
+            .map(|(text, _)| text.clone());
 
         // 5) 绘制。
         let (titlebar_layout, titlebar_hover, maximized) = match &self.shell {
@@ -510,6 +732,7 @@ impl App {
                 zoom_percent,
                 sidebar_open,
                 has_doc,
+                search_hits,
             };
             let events = self.commandbar.show(&mut ui, layout.commandbar, &bar_state);
 
@@ -519,6 +742,14 @@ impl App {
             // 内容区：空状态 / 错误提示 / 连续滚动页面。
             let open_clicked = if has_doc {
                 self.view.draw(&mut ui);
+                // 页面位图之上：搜索命中 → 当前命中 → 文本选区。
+                draw_text_layers(
+                    &mut ui,
+                    &self.view,
+                    &self.search,
+                    &self.selection,
+                    &self.texts,
+                );
                 false
             } else {
                 draw_empty(&mut ui, layout.content, &self.error, &mut self.open_button)
@@ -543,6 +774,8 @@ impl App {
                 page_count,
                 zoom_percent,
                 render_ms: if self.cli.stats { render_ms } else { None },
+                search: search_hits,
+                notice: notice.as_deref(),
             };
             statusbar::show(&mut ui, layout.statusbar, &status);
 
@@ -557,6 +790,9 @@ impl App {
         // 交互动作在绘制结束后统一处理，避免借用冲突。
         if events.search_changed {
             log::debug!("搜索框内容：{:?}", self.commandbar.search_text());
+        }
+        if let Some(dir) = events.search_nav {
+            self.step_search(dir);
         }
         if let Some(action) = events.action {
             self.apply_action(action);
@@ -577,11 +813,13 @@ impl App {
             || uploaded > 0
             || self.view.has_pending()
             || self.sidebar.has_pending()
+            || self.texts.pending()
+            || self.search.is_pending()
             || animating
             || animating_ui;
         self.next_tick = if busy {
             Some(Instant::now() + Duration::from_millis(16))
-        } else if self.commandbar.search_focused() {
+        } else if self.commandbar.search_focused() || notice.is_some() {
             Some(Instant::now() + Duration::from_millis(500))
         } else {
             None
@@ -674,6 +912,15 @@ impl App {
                     self.pick_file();
                     return false;
                 }
+                // 搜索框聚焦时不抢占全选 / 复制（留给文本输入）。
+                Key::Character(text) if text.eq_ignore_ascii_case("a") && !focused => {
+                    self.select_all_page();
+                    return false;
+                }
+                Key::Character(text) if text.eq_ignore_ascii_case("c") && !focused => {
+                    self.copy_selection();
+                    return false;
+                }
                 Key::Character(text) if text == "=" || text == "+" => {
                     self.apply_action(CommandBarAction::ZoomIn);
                     return false;
@@ -701,10 +948,20 @@ impl App {
                 Key::Named(NamedKey::ArrowRight) => {
                     self.commandbar.search_move(1);
                 }
-                Key::Named(NamedKey::Escape) => self.commandbar.blur_search(),
+                // Enter 下一个命中，Shift+Enter 上一个。
+                Key::Named(NamedKey::Enter) => {
+                    let dir = if self.modifiers.shift_key() { -1 } else { 1 };
+                    self.step_search(dir);
+                }
+                Key::Named(NamedKey::Escape) => self.close_search(),
                 _ => {
                     if let Some(text) = &event.text {
                         self.commandbar.search_insert(text);
+                    } else if !ctrl {
+                        // 注入式键盘事件只带 logical_key，没有 text。
+                        if let Key::Character(text) = &event.logical_key {
+                            self.commandbar.search_insert(text);
+                        }
                     }
                 }
             }
@@ -767,10 +1024,13 @@ impl App {
                 if !inside {
                     self.commandbar.blur_search();
                 }
+                // 内容区内按下：开始文本选择（未命中页面则清除选区）。
+                self.press_selection();
             }
             ElementState::Released => {
                 self.input.down = false;
                 self.input.released = true;
+                self.selection.release();
             }
         }
 
@@ -906,6 +1166,10 @@ impl ApplicationHandler for App {
                         }
                     }
                 }
+                // 左键拖动中：更新文本选区。
+                if self.input.down {
+                    self.drag_selection();
+                }
                 if let Some(shell) = self.shell.as_mut() {
                     shell.cursor_moved(pos);
                 }
@@ -931,6 +1195,13 @@ impl ApplicationHandler for App {
                     return;
                 }
                 self.request_redraw();
+            }
+            // 输入法上屏：搜索框内插入已提交的文本（中文输入依赖这里）。
+            WindowEvent::Ime(winit::event::Ime::Commit(text)) => {
+                if self.commandbar.search_focused() {
+                    self.commandbar.search_insert(&text);
+                    self.request_redraw();
+                }
             }
             // 最大化 / 还原后按钮图标需要切换。
             WindowEvent::Occluded(false) => self.request_redraw(),
@@ -958,6 +1229,80 @@ impl ApplicationHandler for App {
         self.next_tick = None;
         self.request_redraw();
         event_loop.set_control_flow(ControlFlow::Wait);
+    }
+}
+
+/// 绘制文本层叠加：全部命中（半透明黄）→ 当前命中（强调色描边）→ 选区（最上层）。
+fn draw_text_layers(
+    ui: &mut UiContext,
+    view: &DocumentView,
+    search: &Search,
+    selection: &Selection,
+    texts: &TextLayer,
+) {
+    let viewport = view.viewport();
+    let current = search.current_index();
+    for (index, hit) in search.hits().iter().enumerate() {
+        if Some(index) == current {
+            continue;
+        }
+        draw_hit_rects(
+            ui,
+            view,
+            hit.page,
+            &hit.rects,
+            viewport,
+            Color::from_argb(HIT_COLOR),
+            None,
+        );
+    }
+    if let Some(hit) = search.current_hit() {
+        draw_hit_rects(
+            ui,
+            view,
+            hit.page,
+            &hit.rects,
+            viewport,
+            Color::from_argb(HIT_CURRENT_COLOR),
+            Some(ui.theme.accent),
+        );
+    }
+    let color = ui.theme.accent.with_alpha(SELECTION_ALPHA);
+    for (page, rect) in selection.rects(texts) {
+        let rect = intersect(view.page_point_rect(page, rect), viewport);
+        if rect.w > 0.5 && rect.h > 0.5 {
+            ui.renderer.draw_overlay_rect(ui.rect(rect), 0.0, color);
+        }
+    }
+}
+
+/// 绘制一页命中矩形：先与页面矩形、可视区求交，保证不越界（滚动 / 缩放都跟随）。
+fn draw_hit_rects(
+    ui: &mut UiContext,
+    view: &DocumentView,
+    page: usize,
+    rects: &[pdfcore::RectPt],
+    viewport: Rect,
+    color: Color,
+    border: Option<Color>,
+) {
+    let page_rect = view.page_rect(page);
+    for rect in rects {
+        let rect = intersect(view.page_point_rect(page, *rect), page_rect);
+        let rect = intersect(rect, viewport);
+        if rect.w <= 0.5 || rect.h <= 0.5 {
+            continue;
+        }
+        match border {
+            Some(border) => ui.renderer.draw_overlay_rect_with_border(
+                ui.rect(rect),
+                0.0,
+                color,
+                ui.px(1.5),
+                border,
+            ),
+            None => ui.renderer.draw_overlay_rect(ui.rect(rect), 0.0, color),
+        }
     }
 }
 

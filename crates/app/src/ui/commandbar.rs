@@ -15,6 +15,8 @@ const BUTTON: f32 = 32.0;
 const SEPARATOR: f32 = 9.0;
 /// 搜索框宽度（DIP）。
 const SEARCH_WIDTH: f32 = 220.0;
+/// 搜索命中计数文本区宽度（DIP）。
+const COUNT_WIDTH: f32 = 64.0;
 /// 页码文本区宽度（DIP）。
 const PAGE_WIDTH: f32 = 64.0;
 /// 缩放百分比文本区宽度（DIP）。
@@ -33,6 +35,8 @@ pub struct CommandBarState {
     pub sidebar_open: bool,
     /// 是否已打开文档。
     pub has_doc: bool,
+    /// 搜索命中计数：(当前序号 1 起，0 表示无命中；总数)；`None` 表示未在搜索。
+    pub search_hits: Option<(usize, usize)>,
 }
 
 /// 命令栏产生的动作。
@@ -53,6 +57,8 @@ pub enum CommandBarAction {
 pub struct BarEvents {
     pub action: Option<CommandBarAction>,
     pub search_changed: bool,
+    /// 搜索命中切换：正为下一个，负为上一个。
+    pub search_nav: Option<i32>,
 }
 
 /// 命令栏控件集合。
@@ -65,6 +71,8 @@ pub struct CommandBar {
     zoom_in: IconButton,
     fit_width: IconButton,
     fit_page: IconButton,
+    hit_prev: IconButton,
+    hit_next: IconButton,
     search: TextBox,
     tooltip: Tooltip,
     /// 搜索框在本帧的位置（DIP），用于点击外部失焦。
@@ -82,6 +90,8 @@ impl CommandBar {
             zoom_in: IconButton::new('\u{E8A3}'),
             fit_width: IconButton::new('\u{E9A6}'),
             fit_page: IconButton::new('\u{E7C4}'),
+            hit_prev: IconButton::new('\u{E70E}'),
+            hit_next: IconButton::new('\u{E70D}'),
             search: TextBox::new("搜索 Ctrl+F").icon('\u{E721}'),
             tooltip: Tooltip::new(),
             search_rect: Rect::default(),
@@ -106,6 +116,11 @@ impl CommandBar {
 
     pub fn blur_search(&mut self) {
         self.search.blur();
+    }
+
+    /// 清空搜索框内容（Esc 关闭搜索时使用）。
+    pub fn search_clear(&mut self) {
+        self.search.clear();
     }
 
     pub fn search_insert(&mut self, text: &str) -> bool {
@@ -271,15 +286,60 @@ impl CommandBar {
         }
         x += BUTTON;
 
-        // 右侧搜索框：空间不足时隐藏，避免与左侧控件重叠。
+        // 右侧搜索区：命中计数 + 上一个/下一个 + 搜索框（从右往左排布）。
+        let mut right = rect.right() - PAD;
         let search_rect = Rect::new(
-            rect.right() - PAD - SEARCH_WIDTH,
+            right - SEARCH_WIDTH,
             rect.y + (rect.h - BUTTON) * 0.5,
             SEARCH_WIDTH,
             BUTTON,
         );
+        right = search_rect.x - GAP;
+
+        // 命中导航只在搜索激活时出现（命中为 0 时按钮禁用）。
+        if let Some((current, total)) = state.search_hits {
+            let next_slot = Rect::new(right - BUTTON, button_y, BUTTON, BUTTON);
+            right = next_slot.x - GAP;
+            let prev_slot = Rect::new(right - BUTTON, button_y, BUTTON, BUTTON);
+            right = prev_slot.x - GAP;
+            let count_rect = Rect::new(right - COUNT_WIDTH, rect.y, COUNT_WIDTH, rect.h);
+            right = count_rect.x - GAP;
+
+            self.hit_next.set_enabled(total > 0);
+            let response = self.hit_next.show(ui, next_slot);
+            if response.hovered {
+                tip = Some((next_slot, "下一个命中 (Enter)"));
+            }
+            if response.clicked {
+                events.search_nav = Some(1);
+            }
+            self.hit_prev.set_enabled(total > 0);
+            let response = self.hit_prev.show(ui, prev_slot);
+            if response.hovered {
+                tip = Some((prev_slot, "上一个命中 (Shift+Enter)"));
+            }
+            if response.clicked {
+                events.search_nav = Some(-1);
+            }
+            let color = if total > 0 {
+                theme.text_secondary
+            } else {
+                theme.text_secondary.with_alpha(0x66)
+            };
+            ui.renderer.draw_text(
+                &format!("{current} / {total}"),
+                ui.rect(count_rect),
+                ui.px(theme.fonts.caption),
+                400,
+                color,
+                Align::Center,
+                true,
+            );
+        }
+
+        // 搜索框：空间不足时隐藏，避免与左侧控件重叠。
         self.search_rect = search_rect;
-        if search_rect.x > x + GAP {
+        if search_rect.x > x + GAP && right > x {
             let response = self.search.show(ui, search_rect);
             events.search_changed = response.changed;
         }
