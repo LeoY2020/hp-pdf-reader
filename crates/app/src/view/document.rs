@@ -23,8 +23,10 @@ const MIN_ZOOM: f32 = DIP_PER_PT * 0.10;
 const MAX_ZOOM: f32 = DIP_PER_PT * 8.0;
 /// 单页纹理像素上限（约 96 MiB BGRA）。
 const MAX_TARGET_PIXELS: f32 = 24.0 * 1024.0 * 1024.0;
-/// 预取范围（屏）。
+/// 默认预取范围（屏）：当前屏上下各 1.5 屏（设置里关闭「预渲染」时收窄到 1 屏）。
 const PREFETCH_SCREENS: f32 = 1.5;
+/// 关闭预渲染时的预取范围（屏）。
+const PREFETCH_SCREENS_MIN: f32 = 1.0;
 /// 滚轮一格对应的滚动距离（DIP）。
 const WHEEL_STEP: f32 = 100.0;
 /// 平滑滚动时间常数（秒）：约 250ms 到位。
@@ -127,6 +129,10 @@ pub struct DocumentView {
     reported_bucket: f32,
     /// 需要调用方递增 epoch。
     epoch_dirty: bool,
+    /// 预取范围（屏）。
+    prefetch: f32,
+    /// 平滑滚动：关闭后滚动立即落位（无缓动）。
+    smooth: bool,
 }
 
 impl DocumentView {
@@ -154,6 +160,8 @@ impl DocumentView {
             zoom_settle_at: Instant::now(),
             reported_bucket: 0.0,
             epoch_dirty: false,
+            prefetch: PREFETCH_SCREENS,
+            smooth: true,
         }
     }
 
@@ -219,7 +227,10 @@ impl DocumentView {
 
         let mut animating = false;
         let delta = self.target_y - self.scroll_y;
-        if delta.abs() > 0.35 {
+        if !self.smooth {
+            // 关闭平滑滚动：直接落位，不做缓动。
+            self.scroll_y = self.target_y;
+        } else if delta.abs() > 0.35 {
             let k = 1.0 - (-dt / SCROLL_TAU).exp();
             self.scroll_y += delta * k;
             animating = true;
@@ -244,6 +255,33 @@ impl DocumentView {
         let dirty = self.epoch_dirty;
         self.epoch_dirty = false;
         dirty
+    }
+
+    /// 设置平滑滚动（关 = 滚动立即落位）。
+    pub fn set_smooth_scroll(&mut self, smooth: bool) {
+        self.smooth = smooth;
+        if !smooth {
+            self.scroll_y = self.target_y;
+        }
+    }
+
+    /// 设置预取范围（屏）：开启预渲染时更宽，滚动时更少空页。
+    pub fn set_prefetch_screens(&mut self, screens: f32) {
+        self.prefetch = if screens > 0.0 {
+            screens
+        } else {
+            PREFETCH_SCREENS_MIN
+        };
+    }
+
+    /// 纹理仓库被重建（切换渲染方式）后调用：丢弃全部句柄与在飞请求，
+    /// 下一帧会按当前视口重新请求。
+    pub fn invalidate_textures(&mut self) {
+        for slot in &mut self.slots {
+            slot.tex = None;
+            slot.req = None;
+            slot.req_at = None;
+        }
     }
 
     // ---------------------------------------------------------------- 查询
@@ -472,8 +510,9 @@ impl DocumentView {
         }
         let bucket = self.desired_bucket(now);
         let zoom = self.zoom;
-        let top = self.scroll_y - self.viewport.h * PREFETCH_SCREENS;
-        let bottom = self.scroll_y + self.viewport.h * (1.0 + PREFETCH_SCREENS);
+        let prefetch = self.prefetch.max(PREFETCH_SCREENS_MIN);
+        let top = self.scroll_y - self.viewport.h * prefetch;
+        let bottom = self.scroll_y + self.viewport.h * (1.0 + prefetch);
         let center = self.scroll_y + self.viewport.h * 0.5;
 
         // 超时请求放行，避免偶发丢帧后该页长期空白。

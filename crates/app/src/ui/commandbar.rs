@@ -37,6 +37,8 @@ pub struct CommandBarState {
     pub has_doc: bool,
     /// 搜索命中计数：(当前序号 1 起，0 表示无命中；总数)；`None` 表示未在搜索。
     pub search_hits: Option<(usize, usize)>,
+    /// 设置面板是否展开（齿轮按钮常驻选中底）。
+    pub settings_open: bool,
     /// 整窗矩形（DIP）：悬浮提示的可用范围。
     pub window: Rect,
 }
@@ -52,6 +54,8 @@ pub enum CommandBarAction {
     ZoomIn,
     FitWidth,
     FitPage,
+    /// 打开设置面板。
+    OpenSettings,
 }
 
 /// 一帧的交互结果。
@@ -75,6 +79,7 @@ pub struct CommandBar {
     fit_page: IconButton,
     hit_prev: IconButton,
     hit_next: IconButton,
+    settings: IconButton,
     search: TextBox,
     tooltip: Tooltip,
     /// 搜索框在本帧的位置（DIP），用于点击外部失焦。
@@ -94,6 +99,7 @@ impl CommandBar {
             fit_page: IconButton::new('\u{E7C4}'),
             hit_prev: IconButton::new('\u{E70E}'),
             hit_next: IconButton::new('\u{E70D}'),
+            settings: IconButton::new('\u{E713}'),
             search: TextBox::new("搜索 Ctrl+F").icon('\u{E721}'),
             tooltip: Tooltip::new(),
             search_rect: Rect::default(),
@@ -288,8 +294,19 @@ impl CommandBar {
         }
         x += BUTTON;
 
-        // 右侧搜索区：命中计数 + 上一个/下一个 + 搜索框（从右往左排布）。
+        // 右侧：设置 → 搜索框 → 命中导航（从右往左排布）。
         let mut right = rect.right() - PAD;
+        let settings_slot = Rect::new(right - BUTTON, button_y, BUTTON, BUTTON);
+        right = settings_slot.x - GAP;
+        self.settings.set_selected(state.settings_open);
+        let response = self.settings.show(ui, settings_slot);
+        if response.hovered {
+            tip = Some((settings_slot, "设置"));
+        }
+        if response.clicked {
+            events.action = Some(CommandBarAction::OpenSettings);
+        }
+
         let search_rect = Rect::new(
             right - SEARCH_WIDTH,
             rect.y + (rect.h - BUTTON) * 0.5,

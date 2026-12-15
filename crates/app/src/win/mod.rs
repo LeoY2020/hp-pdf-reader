@@ -188,6 +188,13 @@ pub fn restore_and_foreground(window: &Window) {
     window.focus_window();
 }
 
+/// 系统是否处于深色模式（Windows 上对应「设置 → 个性化 → 颜色 → 选择默认应用模式」）。
+///
+/// winit 在 Windows 上通过注册表读取该值，取不到时按浅色处理。
+pub fn system_is_dark(window: &Window) -> bool {
+    matches!(window.theme(), Some(winit::window::Theme::Dark))
+}
+
 /// 标题栏命中区域。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TitlebarHit {
@@ -384,6 +391,14 @@ impl WindowShell {
         })
     }
 
+    /// 切换深色沉浸模式（标题栏系统菜单、投影等跟随主题）。
+    ///
+    /// 窗口创建时先应用一次；之后跟随「颜色模式」设置或系统主题变化再次调用。
+    pub fn set_dark(&mut self, dark: bool) {
+        self.dwm.dark = apply_dark_mode(&self.window, dark).unwrap_or(false);
+        log::info!("深色沉浸模式：{}", self.dwm.dark);
+    }
+
     /// 标题栏高度（DIP）：全屏时为 0，相当于隐藏标题栏。
     pub fn titlebar_height(&self) -> f32 {
         if self.fullscreen {
@@ -515,8 +530,8 @@ fn apply_dwm(window: &Window) -> DwmState {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Dwm::{
         DwmExtendFrameIntoClientArea, DwmGetColorizationColor, DwmSetWindowAttribute,
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
     };
     use windows::Win32::UI::Controls::MARGINS;
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -532,15 +547,8 @@ fn apply_dwm(window: &Window) -> DwmState {
     let hwnd = HWND(win32.hwnd.get() as *mut c_void);
 
     unsafe {
-        // 深色沉浸模式（浅色 UI 传 0）。Win10 1809+ 支持。
-        let dark: i32 = 0;
-        state.dark = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark as *const i32 as *const c_void,
-            std::mem::size_of::<i32>() as u32,
-        )
-        .is_ok();
+        // 深色沉浸模式（默认浅色，创建后由 `set_dark` 按设置覆盖）。
+        state.dark = apply_dark_mode(window, false).unwrap_or(false);
 
         // 圆角窗口（Win11）。
         let corner = DWMWCP_ROUND;
@@ -585,6 +593,37 @@ fn apply_dwm(window: &Window) -> DwmState {
 #[cfg(not(windows))]
 fn apply_dwm(_window: &Window) -> DwmState {
     DwmState::default()
+}
+
+/// 设置 / 取消深色沉浸模式；返回是否设置成功（`None` 表示拿不到窗口句柄）。
+#[cfg(windows)]
+fn apply_dark_mode(window: &Window, dark: bool) -> Option<bool> {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+    let value: i32 = if dark { 1 } else { 0 };
+    Some(unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const i32 as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok()
+    })
+}
+
+#[cfg(not(windows))]
+fn apply_dark_mode(_window: &Window, _dark: bool) -> Option<bool> {
+    None
 }
 
 #[cfg(test)]

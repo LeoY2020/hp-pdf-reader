@@ -12,13 +12,16 @@ use anyhow::{anyhow, Context, Result};
 use pdfcore::{Engine, Event};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::Theme as SystemTheme;
 
 use crate::cli::{self, Cli};
 use crate::gpu::{Align, GpuContext, Rect, Renderer, TextureHandle};
+use crate::settings::{self, ColorMode, RenderMode, Settings};
 use crate::single_instance::{self, ForwardRequest, Role};
 use crate::ui::commandbar::{self, CommandBar, CommandBarAction, CommandBarState};
+use crate::ui::settings_panel::{PanelEvents, SettingsChange, SettingsPanel};
 use crate::ui::statusbar::{self, StatusBarState};
 use crate::ui::theme::{Color, Theme};
 use crate::ui::widgets::{
@@ -53,6 +56,10 @@ const HIT_COLOR: u32 = 0x40FF_D24A;
 const HIT_CURRENT_COLOR: u32 = 0x80FF_B900;
 /// 文本选区不透明度（强调色 30%）。
 const SELECTION_ALPHA: u8 = 0x4D;
+/// 开启「预渲染」时的页面预取范围（屏）。
+const PREFETCH_SCREENS_ON: f32 = 2.5;
+/// 关闭「预渲染」时的页面预取范围（屏）。
+const PREFETCH_SCREENS_OFF: f32 = 1.0;
 
 /// 拖入非 PDF 文件时的提示。
 const DROP_NOTICE: &str = "仅支持 PDF 文件";
@@ -213,6 +220,14 @@ struct App {
     state_saved: bool,
     /// 中键拖动时上一次光标 y（DIP）。
     drag_y: Option<f32>,
+    /// 用户设置（持久化到 `%APPDATA%\HpPdfReader\settings.json`）。
+    settings: Settings,
+    /// 设置浮层。
+    panel: SettingsPanel,
+    /// 窗口所在显示服务的句柄（重建 GPU 时复用）。
+    display: Option<OwnedDisplayHandle>,
+    /// 系统当前是否为深色模式。
+    system_dark: bool,
     start: Instant,
     last_frame: Instant,
     /// 下一次需要主动重绘的时刻（轮询渲染结果 / 光标闪烁）。
@@ -227,6 +242,8 @@ struct App {
 impl App {
     fn new(cli: Cli) -> Self {
         let now = Instant::now();
+        let settings = settings::load();
+        let panel = SettingsPanel::new(&settings);
         Self {
             cli,
             shell: None,
@@ -250,6 +267,10 @@ impl App {
             drag_hover: None,
             state_saved: false,
             drag_y: None,
+            settings,
+            panel,
+            display: None,
+            system_dark: false,
             start: now,
             last_frame: now,
             next_tick: None,
@@ -261,17 +282,27 @@ impl App {
     }
 
     fn init(&mut self, event_loop: &ActiveEventLoop) -> Result<()> {
-        let shell = WindowShell::create(event_loop)?;
-        let gpu = GpuContext::new(shell.window.clone(), event_loop.owned_display_handle())?;
+        let mut shell = WindowShell::create(event_loop)?;
+        self.system_dark = win::system_is_dark(&shell.window);
+        let dark = self.settings.color_mode.is_dark(self.system_dark);
+        shell.set_dark(dark);
+        let display = event_loop.owned_display_handle();
+        let gpu = GpuContext::new(
+            shell.window.clone(),
+            display.clone(),
+            self.settings.render_mode.prefers_software(),
+        )?;
         let mut renderer = Renderer::new(&gpu)?;
         renderer.textures_mut().set_budget_bytes(TEXTURE_BUDGET);
+        renderer.warm_up_text(shell.scale);
 
-        self.theme = Theme::light().with_accent(shell.dwm.accent);
+        self.theme = Theme::by_dark(dark).with_accent(shell.dwm.accent);
         log::info!(
-            "窗口 {}×{} @ {:.2}x，GPU = {} ({:?})",
+            "窗口 {}×{} @ {:.2}x，深色模式 = {}，GPU = {} ({:?})",
             shell.size.width,
             shell.size.height,
             shell.scale,
+            dark,
             gpu.adapter_info.name,
             gpu.adapter_info.backend
         );
@@ -279,6 +310,8 @@ impl App {
         self.shell = Some(shell);
         self.gpu = Some(gpu);
         self.renderer = Some(renderer);
+        self.display = Some(display);
+        self.apply_view_settings();
 
         // 安装包写入文件关联后让资源管理器立即刷新图标 / 默认程序。
         // 只在启动时调用一次，成本极低；没有注册表变化时也无副作用。
@@ -293,6 +326,131 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// 把设置同步到文档视图（平滑滚动 / 预取范围）。
+    fn apply_view_settings(&mut self) {
+        self.view.set_smooth_scroll(self.settings.smooth_scroll);
+        self.view.set_prefetch_screens(if self.settings.prerender {
+            PREFETCH_SCREENS_ON
+        } else {
+            PREFETCH_SCREENS_OFF
+        });
+    }
+
+    /// 应用一项设置变化：主题 / 渲染方式 / 滚动 / 预渲染，并立即落盘。
+    fn apply_settings(&mut self, change: SettingsChange) {
+        match change {
+            SettingsChange::ColorMode => {
+                let dark = self.settings.color_mode.is_dark(self.system_dark);
+                let accent = self
+                    .shell
+                    .as_ref()
+                    .map(|shell| shell.dwm.accent)
+                    .unwrap_or_else(|| Theme::light().accent);
+                self.theme = Theme::by_dark(dark).with_accent(accent);
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.set_dark(dark);
+                }
+                log::info!(
+                    "颜色模式已切换：{}（深色 = {dark}）",
+                    self.settings.color_mode.label()
+                );
+            }
+            SettingsChange::RenderMode => self.rebuild_gpu(),
+            SettingsChange::Scroll | SettingsChange::Performance => self.apply_view_settings(),
+        }
+        if let Err(err) = settings::save(&self.settings) {
+            log::warn!("保存设置失败：{err:#}");
+            self.notice = Some(("设置保存失败".to_owned(), Instant::now()));
+        }
+        self.panel.sync(&self.settings);
+        self.request_redraw();
+    }
+
+    /// 重建 GPU 上下文与渲染器（在 GPU / CPU 渲染之间切换）。
+    ///
+    /// 纹理仓库随渲染器一起重建，因此视图里的旧句柄全部作废，
+    /// 下一帧会按当前视口重新请求页面纹理。
+    fn rebuild_gpu(&mut self) {
+        let (Some(shell), Some(display)) = (self.shell.as_ref(), self.display.clone()) else {
+            return;
+        };
+        let window = shell.window.clone();
+        let scale = shell.scale;
+        let software = self.settings.render_mode.prefers_software();
+        // 部分机器的软件适配器（DX12 WARP）无法为本窗口创建交换链，wgpu 会
+        // 以校验错误 panic；这里兜住 panic，失败时保留原上下文并回退设置。
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let gpu = GpuContext::new(window, display, software)?;
+            let mut renderer = Renderer::new(&gpu)?;
+            renderer.textures_mut().set_budget_bytes(TEXTURE_BUDGET);
+            renderer.warm_up_text(scale);
+            Ok::<_, anyhow::Error>((gpu, renderer))
+        }));
+        match built {
+            Ok(Ok((gpu, renderer))) => {
+                log::info!("渲染方式已切换：{}", gpu.adapter_label());
+                self.gpu = Some(gpu);
+                self.renderer = Some(renderer);
+                self.view.invalidate_textures();
+                self.sidebar.invalidate_textures();
+                self.events.clear();
+            }
+            Ok(Err(err)) => {
+                log::error!("重建渲染器失败：{err:#}");
+                self.notice = Some(("切换渲染方式失败".to_owned(), Instant::now()));
+            }
+            Err(_) => {
+                log::error!("软件渲染不可用（交换链创建失败），已回退到原渲染方式");
+                self.notice = Some(("该设备不支持 CPU 渲染，已回退".to_owned(), Instant::now()));
+                // 回退设置，避免下次启动再次失败。
+                self.settings.render_mode = RenderMode::Auto;
+                self.panel.sync(&self.settings);
+                if let Err(err) = settings::save(&self.settings) {
+                    log::warn!("保存设置失败：{err:#}");
+                }
+            }
+        }
+    }
+
+    /// 打开 / 关闭设置面板。
+    fn toggle_settings_panel(&mut self) {
+        if self.panel.is_open() {
+            self.panel.close();
+            log::info!("设置面板已关闭");
+        } else {
+            let bounds = self.window_rect_dip();
+            let top = self.commandbar_bottom();
+            self.panel.sync(&self.settings);
+            self.panel.open(bounds, top);
+            log::info!("设置面板已打开（{bounds:?}，命令栏下沿 {top}）");
+        }
+        self.request_redraw();
+    }
+
+    /// 整窗矩形（DIP）。
+    fn window_rect_dip(&self) -> Rect {
+        let Some(shell) = self.shell.as_ref() else {
+            return Rect::default();
+        };
+        let scale = shell.scale.max(0.5);
+        Rect::new(
+            0.0,
+            0.0,
+            shell.size.width as f32 / scale,
+            shell.size.height as f32 / scale,
+        )
+    }
+
+    /// 命令栏下沿（DIP）：标题栏（全屏时为 0）+ 命令栏高度。
+    fn commandbar_bottom(&self) -> f32 {
+        let titlebar = self
+            .shell
+            .as_ref()
+            .map(|shell| shell.titlebar_height())
+            .unwrap_or(win::TITLEBAR_HEIGHT);
+        titlebar + commandbar::HEIGHT
     }
 
     /// 读取并打开文档，`page` 为 1 起的初始页。
@@ -331,6 +489,10 @@ impl App {
         });
         self.view.jump_to_page(page, PageAlign::Top);
         self.error = None;
+        // 预渲染：不等首帧就发出首屏与相邻页的请求，减少打开时的空白时间。
+        if self.settings.prerender {
+            self.request_textures(Instant::now());
+        }
         self.request_redraw();
         Ok(())
     }
@@ -843,6 +1005,13 @@ impl App {
         };
         let sidebar_open = self.sidebar.is_open();
         let render_ms = self.doc.as_ref().and_then(|doc| doc.render_ms);
+        let settings_open = self.panel.is_open();
+        // 设置面板里展示的当前适配器（取自渲染上下文，重建后自动更新）。
+        let adapter_label = self
+            .gpu
+            .as_ref()
+            .map(|gpu| gpu.adapter_label())
+            .unwrap_or_default();
 
         let (Some(gpu), Some(renderer)) = (self.gpu.as_mut(), self.renderer.as_mut()) else {
             return;
@@ -853,7 +1022,7 @@ impl App {
         self.input.pressed = false;
         self.input.released = false;
 
-        let (events, open_clicked, sidebar_clicked, animating_ui) = {
+        let (events, open_clicked, sidebar_clicked, panel_events, animating_ui) = {
             let mut ui = UiContext {
                 renderer,
                 theme: &theme,
@@ -862,6 +1031,7 @@ impl App {
                 time,
                 input,
                 animating: false,
+                overlay: false,
             };
 
             ui.renderer.begin_frame(gpu, scale, theme.background);
@@ -886,6 +1056,7 @@ impl App {
                 sidebar_open,
                 has_doc,
                 search_hits,
+                settings_open,
                 window: window_rect,
             };
             let events = self.commandbar.show(&mut ui, layout.commandbar, &bar_state);
@@ -940,13 +1111,41 @@ impl App {
             };
             statusbar::show(&mut ui, layout.statusbar, &status);
 
+            // 设置浮层：最后绘制，压在页面与工具栏之上。
+            let panel_events = if self.panel.is_open() {
+                self.panel.show(
+                    &mut ui,
+                    window_rect,
+                    layout.commandbar.bottom(),
+                    &mut self.settings,
+                    &adapter_label,
+                )
+            } else {
+                PanelEvents::default()
+            };
+
             let animating_ui = ui.animating;
             ui.renderer.prepare(gpu);
             if let Err(err) = ui.renderer.present(gpu, &window) {
                 log::error!("提交帧失败：{err:#}");
             }
-            (events, open_clicked, sidebar_clicked, animating_ui)
+            (
+                events,
+                open_clicked,
+                sidebar_clicked,
+                panel_events,
+                animating_ui,
+            )
         };
+
+        // 设置浮层：关闭 / 应用变化（放在绘制之后，避免借用冲突）。
+        if panel_events.close {
+            self.panel.close();
+            window.request_redraw();
+        }
+        if let Some(change) = panel_events.change {
+            self.apply_settings(change);
+        }
 
         // 交互动作在绘制结束后统一处理，避免借用冲突。
         if events.search_changed {
@@ -1009,6 +1208,7 @@ impl App {
             CommandBarAction::ZoomIn => self.view.zoom_step(1, now),
             CommandBarAction::FitWidth => self.view.set_zoom_mode(ZoomMode::FitWidth),
             CommandBarAction::FitPage => self.view.set_zoom_mode(ZoomMode::FitPage),
+            CommandBarAction::OpenSettings => self.toggle_settings_panel(),
         }
     }
 
@@ -1057,6 +1257,12 @@ impl App {
     /// 键盘输入；返回是否需要退出。
     fn on_key(&mut self, event: &KeyEvent) -> bool {
         if event.state != ElementState::Pressed {
+            return false;
+        }
+        // 设置面板打开时 Esc 只关面板，不退出程序。
+        if self.panel.is_open() && matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
+            self.panel.close();
+            self.request_redraw();
             return false;
         }
         let ctrl = self.modifiers.control_key();
@@ -1178,19 +1384,31 @@ impl App {
             ElementState::Pressed => {
                 self.input.down = true;
                 self.input.pressed = true;
-                // 点击搜索框以外的区域时让它失焦。
-                let cursor = self.input.cursor;
-                let search = self.commandbar.search_rect();
-                let scale = self.shell.as_ref().map(|shell| shell.scale).unwrap_or(1.0);
-                let inside = cursor.0 >= search.x * scale
-                    && cursor.0 < search.right() * scale
-                    && cursor.1 >= search.y * scale
-                    && cursor.1 < search.bottom() * scale;
-                if !inside {
-                    self.commandbar.blur_search();
+                if self.panel.is_open() {
+                    // 面板打开时点击面板外：先关闭面板，并吞掉这次按下，
+                    // 避免同一帧又触发命令栏按钮或开始文本选择。
+                    let cursor = self.cursor_dip();
+                    if !self.panel.contains(cursor) {
+                        self.panel.close();
+                        self.commandbar.blur_search();
+                        self.input.down = false;
+                        self.input.pressed = false;
+                    }
+                } else {
+                    // 点击搜索框以外的区域时让它失焦。
+                    let cursor = self.input.cursor;
+                    let search = self.commandbar.search_rect();
+                    let scale = self.shell.as_ref().map(|shell| shell.scale).unwrap_or(1.0);
+                    let inside = cursor.0 >= search.x * scale
+                        && cursor.0 < search.right() * scale
+                        && cursor.1 >= search.y * scale
+                        && cursor.1 < search.bottom() * scale;
+                    if !inside {
+                        self.commandbar.blur_search();
+                    }
+                    // 内容区内按下：开始文本选择（未命中页面则清除选区）。
+                    self.press_selection();
                 }
-                // 内容区内按下：开始文本选择（未命中页面则清除选区）。
-                self.press_selection();
             }
             ElementState::Released => {
                 self.input.down = false;
@@ -1240,6 +1458,10 @@ impl App {
 
     /// 滚轮：普通滚动内容区 / 侧栏，Ctrl+滚轮以光标为锚点缩放。
     fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        // 设置面板打开时不滚动文档，避免误操作。
+        if self.panel.is_open() {
+            return;
+        }
         let now = Instant::now();
         let ctrl = self.modifiers.control_key();
         let cursor = self.cursor_dip();
@@ -1254,8 +1476,17 @@ impl App {
             self.request_redraw();
             return;
         }
+        // 方向：winit 约定「正 = 滚轮向前 / 手指上推」。
+        // 默认按 Windows 传统方向（正 → 视口向文档开头翻），
+        // 开启「自然滚动」后取反，让内容跟随手指移动。
+        let sign = if self.settings.natural_scroll {
+            1.0
+        } else {
+            -1.0
+        };
         match delta {
             MouseScrollDelta::LineDelta(_, y) => {
+                let dy = sign * y;
                 let sidebar = self.sidebar.rect();
                 let in_sidebar = self.sidebar.is_open()
                     && cursor.0 >= sidebar.x
@@ -1263,13 +1494,13 @@ impl App {
                     && cursor.1 >= sidebar.y
                     && cursor.1 < sidebar.bottom();
                 if in_sidebar {
-                    self.sidebar.scroll_wheel(y);
+                    self.sidebar.scroll_wheel(dy);
                 } else {
-                    self.view.scroll_wheel(y);
+                    self.view.scroll_wheel(dy);
                 }
             }
             MouseScrollDelta::PixelDelta(pos) => {
-                self.view.scroll_wheel_pixels(pos.y as f32);
+                self.view.scroll_wheel_pixels(sign * pos.y as f32);
             }
         }
         self.request_redraw();
@@ -1386,6 +1617,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.commandbar.search_focused() {
                     self.commandbar.search_insert(&text);
                     self.request_redraw();
+                }
+            }
+            // 系统主题变化：只在「跟随系统」时实时换肤。
+            WindowEvent::ThemeChanged(theme) => {
+                self.system_dark = theme == SystemTheme::Dark;
+                if self.settings.color_mode == ColorMode::System {
+                    self.apply_settings(SettingsChange::ColorMode);
                 }
             }
             // 最大化 / 还原后按钮图标需要切换。

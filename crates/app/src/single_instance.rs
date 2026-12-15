@@ -80,8 +80,19 @@ pub fn decode(payload: &str) -> Option<ForwardRequest> {
     let (path, page) = payload.rsplit_once('\u{0}')?;
     let page = page.trim().parse::<usize>().ok()?;
     let path = path.trim_matches('\u{0}');
+    // 只接受绝对路径：转发请求来自本机同一用户的进程，拒绝相对路径可以避免
+    // 依赖第一实例的当前工作目录产生意外行为。
+    let path = if path.is_empty() {
+        None
+    } else {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return None;
+        }
+        Some(path)
+    };
     Some(ForwardRequest {
-        path: (!path.is_empty()).then(|| PathBuf::from(path)),
+        path,
         page: (page > 0).then_some(page),
     })
 }
@@ -389,6 +400,8 @@ mod tests {
         assert_eq!(decode("no-separator"), None);
         assert_eq!(decode("path\u{0}abc"), None);
         assert_eq!(decode("path\u{0}-1"), None);
+        // 相对路径不被接受（避免依赖第一实例的工作目录）
+        assert_eq!(decode("relative.pdf\u{0}1"), None);
     }
 
     #[test]

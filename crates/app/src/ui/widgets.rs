@@ -46,11 +46,41 @@ pub struct UiContext<'a> {
     pub input: InputState,
     /// 本帧是否仍有动画在推进（用于继续请求重绘）。
     pub animating: bool,
+    /// 控件是否画到叠加层：浮层（如设置面板）内部必须为 true，
+    /// 否则基础图层的矩形会被浮层底色完全遮住。
+    pub overlay: bool,
 }
 
 impl UiContext<'_> {
     pub fn px(&self, dip: f32) -> f32 {
         dip * self.scale
+    }
+
+    /// 画圆角矩形（按 [`Self::overlay`] 选择图层）。
+    pub fn fill_rect(&mut self, px: Rect, radius: f32, color: Color) {
+        if self.overlay {
+            self.renderer.draw_overlay_rect(px, radius, color);
+        } else {
+            self.renderer.draw_rect(px, radius, color);
+        }
+    }
+
+    /// 画带描边的圆角矩形（按 [`Self::overlay`] 选择图层）。
+    pub fn fill_rect_with_border(
+        &mut self,
+        px: Rect,
+        radius: f32,
+        fill: Color,
+        border_w: f32,
+        border: Color,
+    ) {
+        if self.overlay {
+            self.renderer
+                .draw_overlay_rect_with_border(px, radius, fill, border_w, border);
+        } else {
+            self.renderer
+                .draw_rect_with_border(px, radius, fill, border_w, border);
+        }
     }
 
     /// DIP 矩形 → 物理像素矩形。
@@ -236,12 +266,10 @@ impl IconButton {
         let radius = ui.px(theme.radii.small);
         if self.enabled {
             if self.hover > 0.002 {
-                ui.renderer
-                    .draw_rect(px, radius, fade(theme.control_hover, self.hover));
+                ui.fill_rect(px, radius, fade(theme.control_hover, self.hover));
             }
             if self.press > 0.002 {
-                ui.renderer
-                    .draw_rect(px, radius, fade(theme.control_pressed, self.press));
+                ui.fill_rect(px, radius, fade(theme.control_pressed, self.press));
             }
         }
         let color = if self.enabled {
@@ -497,13 +525,8 @@ impl TextBox {
         } else {
             theme.text_secondary.with_alpha(0x2E)
         };
-        ui.renderer.draw_rect_with_border(
-            px,
-            radius,
-            Color::from_argb(0xFFFD_FDFD),
-            ui.px(1.0),
-            border,
-        );
+        ui.renderer
+            .draw_rect_with_border(px, radius, theme.field, ui.px(1.0), border);
         if self.focused {
             let line_h = ui.px(2.0);
             ui.renderer.draw_rect(
@@ -589,6 +612,240 @@ impl TextBox {
     }
 }
 
+/// 开关（Fluent ToggleSwitch）：40×20 DIP 轨道 + 12 DIP 圆点，150ms 位移动画。
+pub struct Toggle {
+    on: bool,
+    /// 圆点位置动画值 0（关）..1（开）。
+    anim: f32,
+    hover: f32,
+    active: bool,
+}
+
+/// 开关轨道的尺寸令牌（DIP）。
+const TOGGLE_W: f32 = 40.0;
+const TOGGLE_H: f32 = 20.0;
+const TOGGLE_THUMB: f32 = 12.0;
+
+impl Toggle {
+    pub fn new(on: bool) -> Self {
+        Self {
+            on,
+            anim: if on { 1.0 } else { 0.0 },
+            hover: 0.0,
+            active: false,
+        }
+    }
+
+    /// 同步外部状态（设置面板每次打开时调用）。
+    pub fn set(&mut self, on: bool) {
+        self.on = on;
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on
+    }
+
+    /// `rect` 为开关本体（DIP）。
+    pub fn show(&mut self, ui: &mut UiContext, rect: Rect) -> WidgetResponse {
+        let mut response = WidgetResponse::default();
+        // 命中区域比视觉略大，避免 20dip 高的小控件难以点中。
+        let hit = ui.hit(Rect::new(
+            rect.x - 6.0,
+            rect.y - 6.0,
+            rect.w + 12.0,
+            rect.h + 12.0,
+        ));
+        response.hovered = hit;
+        if hit && ui.input.pressed {
+            self.active = true;
+        }
+        if ui.input.released {
+            if self.active && hit {
+                self.on = !self.on;
+                response.clicked = true;
+                response.changed = true;
+            }
+            self.active = false;
+        }
+        response.pressed = self.active && hit;
+
+        ui.animating |= approach(&mut self.hover, if hit { 1.0 } else { 0.0 }, ui.dt);
+        ui.animating |= approach(&mut self.anim, if self.on { 1.0 } else { 0.0 }, ui.dt);
+
+        let theme = ui.theme;
+        let px = ui.rect(rect);
+        let radius = ui.px(TOGGLE_H * 0.5);
+        // WinUI 3 ToggleSwitch：关=透明轨道 + 描边，开=强调色填充。
+        if self.on {
+            ui.fill_rect(px, radius, theme.accent);
+        } else {
+            ui.fill_rect_with_border(
+                px,
+                radius,
+                Color::TRANSPARENT,
+                ui.px(1.0),
+                theme
+                    .text_secondary
+                    .with_alpha(if self.hover > 0.3 { 0xA6 } else { 0x8A }),
+            );
+        }
+        // 圆点：关时贴左、开时贴右，位置随动画值插值。
+        let inset = (TOGGLE_H - TOGGLE_THUMB) * 0.5;
+        let travel = TOGGLE_W - TOGGLE_THUMB - inset * 2.0;
+        let x = rect.x + inset + travel * self.anim;
+        let thumb = Rect::new(x, rect.y + inset, TOGGLE_THUMB, TOGGLE_THUMB);
+        let thumb_color = if self.on {
+            if theme.dark {
+                Color::from_argb(0xFF20_2020)
+            } else {
+                Color::WHITE
+            }
+        } else if theme.dark {
+            Color::from_argb(0xFFB0_B0B0)
+        } else {
+            Color::from_argb(0xFF5D_5D5D)
+        };
+        ui.fill_rect(ui.rect(thumb), ui.px(TOGGLE_THUMB * 0.5), thumb_color);
+        response
+    }
+}
+
+/// 分段控件（3 段，Fluent Segmented）：轨道 + 选中滑块 + 居中文字。
+pub struct Segmented {
+    /// 段数（固定 3，面板里两处都是 3 段）。
+    count: usize,
+    selected: usize,
+    hover: [f32; 3],
+    press: [f32; 3],
+    active: Option<usize>,
+}
+
+impl Segmented {
+    pub fn new(count: usize, selected: usize) -> Self {
+        let count = count.clamp(1, 3);
+        Self {
+            count,
+            selected: selected.min(count - 1),
+            hover: [0.0; 3],
+            press: [0.0; 3],
+            active: None,
+        }
+    }
+
+    pub fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub fn set_selected(&mut self, selected: usize) {
+        self.selected = selected.min(self.count - 1);
+    }
+
+    /// `labels` 长度应与段数一致（多余项忽略、缺失项留空）。
+    pub fn show(&mut self, ui: &mut UiContext, rect: Rect, labels: &[&str]) -> WidgetResponse {
+        let mut response = WidgetResponse::default();
+        let theme = ui.theme;
+        let px = ui.rect(rect);
+        let radius = ui.px(theme.radii.small);
+        let segment = rect.w / self.count as f32;
+
+        // 轨道：输入框同色 + 1px 描边。
+        ui.fill_rect_with_border(
+            px,
+            radius,
+            theme.field,
+            ui.px(1.0),
+            theme.text_secondary.with_alpha(0x2E),
+        );
+
+        // 选中滑块：WinUI 3 用强调色填充 + 反色文字。
+        let selected_rect = Rect::new(
+            rect.x + segment * self.selected as f32 + 2.0,
+            rect.y + 2.0,
+            segment - 4.0,
+            rect.h - 4.0,
+        );
+        ui.fill_rect(ui.rect(selected_rect), radius - ui.px(2.0), theme.accent);
+        // 强调色偏亮（深色主题）时用深色文字，浅色主题用白字。
+        let on_accent = if theme.dark {
+            Color::from_argb(0xFF20_2020)
+        } else {
+            Color::WHITE
+        };
+
+        for index in 0..self.count {
+            let slot = Rect::new(rect.x + segment * index as f32, rect.y, segment, rect.h);
+            let hit = ui.hit(slot);
+            if hit && ui.input.pressed {
+                self.active = Some(index);
+            }
+            if ui.input.released && self.active == Some(index) && hit && index != self.selected {
+                self.selected = index;
+                response.changed = true;
+            }
+            let pressed = self.active == Some(index) && hit;
+            ui.animating |= approach(
+                &mut self.hover[index],
+                if hit && index != self.selected {
+                    1.0
+                } else {
+                    0.0
+                },
+                ui.dt,
+            );
+            ui.animating |= approach(
+                &mut self.press[index],
+                if pressed { 1.0 } else { 0.0 },
+                ui.dt,
+            );
+            if self.hover[index] > 0.002 && index != self.selected {
+                ui.fill_rect(
+                    ui.rect(Rect::new(
+                        slot.x + 2.0,
+                        slot.y + 2.0,
+                        slot.w - 4.0,
+                        slot.h - 4.0,
+                    )),
+                    radius - ui.px(2.0),
+                    fade(theme.control_hover, self.hover[index]),
+                );
+            }
+            if self.press[index] > 0.002 {
+                ui.fill_rect(
+                    ui.rect(Rect::new(
+                        slot.x + 2.0,
+                        slot.y + 2.0,
+                        slot.w - 4.0,
+                        slot.h - 4.0,
+                    )),
+                    radius - ui.px(2.0),
+                    fade(theme.control_pressed, self.press[index]),
+                );
+            }
+            let color = if index == self.selected {
+                on_accent
+            } else {
+                theme.text_primary
+            };
+            if let Some(label) = labels.get(index) {
+                ui.renderer.draw_text(
+                    label,
+                    ui.rect(slot),
+                    ui.px(theme.fonts.body),
+                    if index == self.selected { 600 } else { 400 },
+                    color,
+                    Align::Center,
+                    true,
+                );
+            }
+        }
+        // 抬起后清除按下态（必须在循环外：否则第一段就会把它清掉）。
+        if ui.input.released {
+            self.active = None;
+        }
+        response
+    }
+}
+
 /// 悬浮提示：hover 400ms 后出现。
 ///
 /// 视觉遵循 WinUI 浅色规范：`#F2F9F9F9` 底 + 1px `#0F000000` 描边 + 8dip 圆角，
@@ -603,9 +860,6 @@ const TOOLTIP_PAD: f32 = 8.0;
 const TOOLTIP_HEIGHT: f32 = 28.0;
 const TOOLTIP_GAP: f32 = 4.0;
 const TOOLTIP_MARGIN: f32 = 4.0;
-const TOOLTIP_BG: u32 = 0xF2F9_F9F9;
-const TOOLTIP_BORDER: u32 = 0x0F00_0000;
-const TOOLTIP_TEXT: u32 = 0xE400_0000;
 
 impl Tooltip {
     pub fn new() -> Self {
@@ -675,9 +929,9 @@ impl Tooltip {
         ui.renderer.draw_overlay_rect_with_border(
             px,
             ui.px(theme.radii.medium),
-            Color::from_argb(TOOLTIP_BG),
+            theme.tooltip_bg,
             ui.px(1.0),
-            Color::from_argb(TOOLTIP_BORDER),
+            theme.tooltip_border,
         );
         ui.renderer.draw_text(
             text,
@@ -689,7 +943,7 @@ impl Tooltip {
             )),
             ui.px(font),
             400,
-            Color::from_argb(TOOLTIP_TEXT),
+            theme.tooltip_text,
             Align::Center,
             true,
         );

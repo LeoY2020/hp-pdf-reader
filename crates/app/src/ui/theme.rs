@@ -121,6 +121,16 @@ pub struct Theme {
     pub accent: Color,
     pub control_hover: Color,
     pub control_pressed: Color,
+    /// 输入框 / 分段控件轨道底色。
+    pub field: Color,
+    /// 设置卡片底色（WinUI `CardBackground`）。
+    pub card: Color,
+    /// 悬浮提示底色。
+    pub tooltip_bg: Color,
+    /// 悬浮提示描边。
+    pub tooltip_border: Color,
+    /// 悬浮提示文字。
+    pub tooltip_text: Color,
     /// 阴影颜色。
     pub shadow: Color,
     pub radii: Radii,
@@ -142,6 +152,11 @@ impl Theme {
             accent: Color::from_argb(0xFF00_67C0),
             control_hover: Color::from_argb(0x0A00_0000),
             control_pressed: Color::from_argb(0x0600_0000),
+            field: Color::from_argb(0xFFFF_FFFF),
+            card: Color::from_argb(0xB3FF_FFFF),
+            tooltip_bg: Color::from_argb(0xF2F9_F9F9),
+            tooltip_border: Color::from_argb(0x0F00_0000),
+            tooltip_text: Color::from_argb(0xE400_0000),
             shadow: Color::from_argb(0x1F00_0000),
             radii: Radii {
                 small: 4.0,
@@ -162,12 +177,12 @@ impl Theme {
         }
     }
 
-    /// 深色主题（结构预留，本版不启用）。
+    /// 深色主题（Win11 深色 Fluent 近似值）。
     pub fn dark() -> Self {
         Self {
             dark: true,
             background: Color::from_argb(0xFF20_2020),
-            layer: Color::from_argb(0xF920_2020),
+            layer: Color::from_argb(0xF92B_2B2B),
             layer_alt: Color::from_argb(0xE62C_2C2C),
             stroke: Color::from_argb(0x0FFF_FFFF),
             text_primary: Color::from_argb(0xE4FF_FFFF),
@@ -175,8 +190,22 @@ impl Theme {
             accent: Color::from_argb(0xFF60_CDFF),
             control_hover: Color::from_argb(0x0FFF_FFFF),
             control_pressed: Color::from_argb(0x06FF_FFFF),
+            field: Color::from_argb(0xFF32_3232),
+            card: Color::from_argb(0x0DFF_FFFF),
+            tooltip_bg: Color::from_argb(0xF22C_2C2C),
+            tooltip_border: Color::from_argb(0x0FFF_FFFF),
+            tooltip_text: Color::from_argb(0xE4FF_FFFF),
             shadow: Color::from_argb(0x6600_0000),
             ..Self::light()
+        }
+    }
+
+    /// 按明暗标志取主题。
+    pub fn by_dark(dark: bool) -> Self {
+        if dark {
+            Self::dark()
+        } else {
+            Self::light()
         }
     }
 

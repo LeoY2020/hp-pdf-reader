@@ -91,6 +91,11 @@ impl Renderer {
         &mut self.textures
     }
 
+    /// 字体预热：见 [`TextSystem::warm_up`]。
+    pub fn warm_up_text(&mut self, scale: f32) {
+        self.text.warm_up(scale);
+    }
+
     /// 上传一张 BGRA8 图片，返回句柄。
     pub fn upload_bgra(
         &mut self,
@@ -182,7 +187,11 @@ impl Renderer {
         border_width: f32,
         border_color: Color,
     ) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
+        // 允许「只描边、不填充」的矩形（开关关闭态的轨道）。
+        if rect.w <= 0.0
+            || rect.h <= 0.0
+            || (color.a == 0 && (border_width <= 0.0 || border_color.a == 0))
+        {
             return;
         }
         self.shapes.push_rect(RectInstance {
@@ -237,7 +246,11 @@ impl Renderer {
         border_width: f32,
         border_color: Color,
     ) {
-        if rect.w <= 0.0 || rect.h <= 0.0 || color.a == 0 {
+        // 允许「只描边、不填充」的矩形。
+        if rect.w <= 0.0
+            || rect.h <= 0.0
+            || (color.a == 0 && (border_width <= 0.0 || border_color.a == 0))
+        {
             return;
         }
         self.shapes.push_overlay(RectInstance {

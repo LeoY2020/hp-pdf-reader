@@ -194,6 +194,15 @@ impl Sidebar {
         }
     }
 
+    /// 纹理仓库被重建（切换渲染方式）后调用：丢弃全部句柄与在飞请求。
+    pub fn invalidate_textures(&mut self) {
+        for item in &mut self.items {
+            item.tex = None;
+            item.req = None;
+            item.req_at = None;
+        }
+    }
+
     /// 生成本帧的缩略图请求（可视区 ± 预取页）。
     pub fn plan_requests(&mut self, now: Instant) -> &[ThumbRequest] {
         self.requests.clear();

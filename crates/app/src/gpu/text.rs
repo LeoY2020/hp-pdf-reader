@@ -127,6 +127,48 @@ impl TextSystem {
         &self.ui_family
     }
 
+    /// 字体预热：启动时先对常用界面文字做一次 shaping。
+    ///
+    /// cosmic-text 的 shaping 结果按「文本 + 字重 + 字号」缓存，首次出现的文字若在
+    /// 首帧才排版会明显拖慢首屏；这里提前把命令栏 / 状态栏 / 设置面板的文案过一遍。
+    /// 排版结果不保留（键里含宽度，实际绘制时宽度不同），预热的是字体库与字形缓存。
+    pub fn warm_up(&mut self, scale: f32) {
+        const TEXTS: [&str; 24] = [
+            "HP PDF Reader",
+            "搜索 Ctrl+F",
+            "打开 PDF",
+            "打开 PDF 文件开始阅读",
+            "侧栏",
+            "上一页",
+            "下一页",
+            "缩小",
+            "放大",
+            "适应宽度",
+            "适应页面",
+            "设置",
+            "颜色模式",
+            "渲染方式",
+            "跟随系统",
+            "浅色",
+            "深色",
+            "自动",
+            "自然滚动（内容跟随手指）",
+            "平滑滚动",
+            "预渲染首屏与相邻页",
+            "1 / 1",
+            "100%",
+            "已复制",
+        ];
+        let scale = scale.max(0.5);
+        for px in [14.0_f32 * scale, 12.0 * scale] {
+            for text in TEXTS {
+                let key = TextKey::new(text, px, 400, 400.0 * scale, true, false);
+                let _ = build_entry(&mut self.font_system, &key, &self.ui_family);
+            }
+        }
+        log::debug!("字体预热完成（{} 段文案）", TEXTS.len() * 2);
+    }
+
     pub fn begin(&mut self) {
         self.draws.clear();
     }

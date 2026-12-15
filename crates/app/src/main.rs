@@ -6,6 +6,7 @@
 mod app;
 mod cli;
 mod gpu;
+mod settings;
 mod single_instance;
 mod ui;
 mod view;

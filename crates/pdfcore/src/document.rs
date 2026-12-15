@@ -115,7 +115,16 @@ impl WorkerDoc {
 
     /// 读取所有页面的显示尺寸（已按页面固有旋转交换宽高）。
     pub(crate) fn page_sizes(&self) -> Result<Vec<PageSize>> {
+        /// 页数上限：UI 侧按页数分配数组，异常文档不应让它无上限增长。
+        const MAX_PAGES: i32 = 20_000;
+
         let pages = self.doc.pages();
+        if pages.len() > MAX_PAGES {
+            return Err(PdfError::OpenFailed(format!(
+                "页数过多（{} 页，上限 {MAX_PAGES} 页）",
+                pages.len()
+            )));
+        }
         let mut sizes = Vec::with_capacity(pages.len().max(0) as usize);
 
         for index in 0..pages.len() {

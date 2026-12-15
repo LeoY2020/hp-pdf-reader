@@ -21,6 +21,8 @@ use winit::window::Window;
 pub struct GpuContext {
     pub instance: wgpu::Instance,
     pub adapter_info: wgpu::AdapterInfo,
+    /// 当前适配器是否为软件光栅化（CPU 渲染 / 系统无独显时的回退）。
+    pub software: bool,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub surface: wgpu::Surface<'static>,
@@ -33,7 +35,14 @@ impl GpuContext {
     ///
     /// 后端优先级：DX12 → Vulkan → GL。`request_adapter` 不一定按该顺序返回，
     /// 因此这里显式枚举适配器并按后端排序，逐个尝试创建设备。
-    pub fn new(window: Arc<Window>, display: OwnedDisplayHandle) -> Result<Self> {
+    ///
+    /// `prefer_software` 为真时（设置里的「CPU 渲染」）先请求系统的软件回退适配器
+    /// （Windows 上是 DX12 WARP），失败后按正常流程回退，保证一定能出图。
+    pub fn new(
+        window: Arc<Window>,
+        display: OwnedDisplayHandle,
+        prefer_software: bool,
+    ) -> Result<Self> {
         let backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN | wgpu::Backends::GL;
         let mut desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
         desc.backends = backends;
@@ -60,13 +69,36 @@ impl GpuContext {
         candidates.sort_by_key(|(rank, _)| *rank);
 
         let mut chosen: Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> = None;
-        for (_, adapter) in candidates {
-            match pollster::block_on(adapter.request_device(&device_desc)) {
-                Ok((device, queue)) => {
-                    chosen = Some((adapter, device, queue));
-                    break;
+        if prefer_software {
+            // 优先系统的软件回退适配器（WARP / lavapipe）。
+            match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                force_fallback_adapter: true,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })) {
+                Ok(adapter) => {
+                    let info = adapter.get_info();
+                    match pollster::block_on(adapter.request_device(&device_desc)) {
+                        Ok((device, queue)) => {
+                            log::info!("已启用 CPU 渲染：{}（{:?}）", info.name, info.device_type);
+                            chosen = Some((adapter, device, queue));
+                        }
+                        Err(err) => log::warn!("软件适配器 {} 不可用：{err}", info.name),
+                    }
                 }
-                Err(err) => log::warn!("适配器 {} 不可用：{err}", adapter.get_info().name),
+                Err(err) => log::warn!("没有可用的软件适配器（{err}），回退到硬件渲染"),
+            }
+        }
+        if chosen.is_none() {
+            for (_, adapter) in candidates {
+                match pollster::block_on(adapter.request_device(&device_desc)) {
+                    Ok((device, queue)) => {
+                        chosen = Some((adapter, device, queue));
+                        break;
+                    }
+                    Err(err) => log::warn!("适配器 {} 不可用：{err}", adapter.get_info().name),
+                }
             }
         }
         let (adapter, device, queue) = match chosen {
@@ -88,11 +120,13 @@ impl GpuContext {
         };
 
         let adapter_info = adapter.get_info();
+        let software = adapter_info.device_type == wgpu::DeviceType::Cpu;
         log::info!(
-            "GPU: {} ({:?}, {:?})",
+            "GPU: {} ({:?}, {:?}{})",
             adapter_info.name,
             adapter_info.backend,
-            adapter_info.device_type
+            adapter_info.device_type,
+            if software { "，软件渲染" } else { "" }
         );
 
         let caps = surface.get_capabilities(&adapter);
@@ -130,12 +164,23 @@ impl GpuContext {
         Ok(Self {
             instance,
             adapter_info,
+            software,
             device,
             queue,
             surface,
             config,
             format,
         })
+    }
+
+    /// 适配器描述（设置面板展示用）：`名称 · 后端`。
+    pub fn adapter_label(&self) -> String {
+        format!(
+            "{} · {:?}{}",
+            self.adapter_info.name,
+            self.adapter_info.backend,
+            if self.software { "（软件）" } else { "" }
+        )
     }
 
     /// 窗口尺寸变化后重配表面。

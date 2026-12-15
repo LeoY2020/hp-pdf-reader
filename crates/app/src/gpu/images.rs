@@ -112,6 +112,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// 单张纹理的最大边长（像素）：超过一律拒绝，避免异常数据分配超大纹理。
+const MAX_TEXTURE_DIM: u32 = 16_384;
+/// 单张纹理的最大像素数（约 256 MiB 的 RGBA 数据）。
+const MAX_TEXTURE_PIXELS: u64 = 64 * 1024 * 1024;
+
 /// 一张已上传的纹理。
 pub struct TextureEntry {
     /// 纹理尺寸（调试与统计用）。
@@ -226,11 +231,20 @@ impl TextureStore {
         if width == 0 || height == 0 {
             return None;
         }
+        // 尺寸上限：像素数与边长双重限制，配合数据长度校验防止越界读取。
+        if width > MAX_TEXTURE_DIM
+            || height > MAX_TEXTURE_DIM
+            || u64::from(width) * u64::from(height) > MAX_TEXTURE_PIXELS
+        {
+            log::warn!("纹理尺寸超限，已拒绝上传：{width}×{height}");
+            return None;
+        }
         let src_stride = width as usize * 4;
-        if bgra.len() < src_stride * height as usize {
+        let expected = src_stride * height as usize;
+        if bgra.len() < expected {
             log::warn!(
-                "纹理上传数据不足：期望 {} 字节",
-                src_stride * height as usize
+                "纹理上传数据不足：期望 {expected} 字节，实际 {}",
+                bgra.len()
             );
             return None;
         }
