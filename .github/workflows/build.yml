@@ -21,11 +21,22 @@ jobs:
     runs-on: windows-latest
 
     steps:
+      # actions/checkout 目前与 SHA-256 对象格式仓库不兼容（mismatched algorithms），改为手工拉取
       - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          # 仓库为 SHA-256 对象格式，按引用名拉取以避免按 SHA 浅取失败
-          ref: ${{ github.event_name == 'pull_request' && format('refs/pull/{0}/merge', github.event.pull_request.number) || github.ref }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GH_REF: ${{ github.ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://x-access-token:$env:GH_TOKEN@github.com/$env:GH_REPO.git"
+          git init -q --object-format=sha256 .
+          git remote add origin $url
+          git fetch --depth 1 origin $env:GH_REF
+          if ($LASTEXITCODE -ne 0) { throw "git fetch 失败: $env:GH_REF" }
+          git checkout -q FETCH_HEAD
+          git log --oneline -1
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
