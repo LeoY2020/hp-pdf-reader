@@ -78,10 +78,7 @@ impl ScrollLayout {
 
     /// 第 `idx` 页矩形（未乘缩放）。
     pub fn page_rect(&self, pages: &[PageSize], idx: usize, viewport_w: f32) -> RectPt {
-        let pages_w = pages
-            .iter()
-            .map(|p| p.width)
-            .fold(0.0_f32, f32::max);
+        let pages_w = pages.iter().map(|p| p.width).fold(0.0_f32, f32::max);
         let offset_x = ((viewport_w - pages_w) * 0.5).max(0.0);
         RectPt::new(
             offset_x,
