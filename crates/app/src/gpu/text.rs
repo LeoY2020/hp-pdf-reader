@@ -243,10 +243,7 @@ impl TextSystem {
                 left: draw.rect.x.floor() as i32 - 1,
                 top: draw.rect.y.floor() as i32 - 6,
                 right: (draw.rect.x + draw.rect.w).ceil() as i32 + 1,
-                bottom: (draw.rect.y + draw.rect.h)
-                    .max(text_bottom)
-                    .ceil() as i32
-                    + 6,
+                bottom: (draw.rect.y + draw.rect.h).max(text_bottom).ceil() as i32 + 6,
             };
             areas.push(TextArea {
                 buffer: &entry.buffer,
