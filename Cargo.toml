@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = ["crates/pdfcore", "crates/app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/LeoY2020/hp-pdf-reader"
+
+[workspace.dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+crossbeam-channel = "0.5"
+log = "0.4"
+env_logger = "0.11"
+lru = "0.19"
+once_cell = "1"
+pollster = "1"
+thiserror = "2"
+parking_lot = "0.12"
+# PDF 引擎
+pdfium-render = "0.9"
+# GPU / 窗口 / 文本
+wgpu = "30.0.2"
+winit = "0.30"
+glyphon = "0.12"
+cosmic-text = "0.19"
+windows = "0.62"
+# 系统集成
+arboard = "3"
+rfd = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

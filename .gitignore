@@ -1,0 +1,6 @@
+/target
+/dist
+/.trae
+*.pdb
+*.dll
+!installer/**/*.dll

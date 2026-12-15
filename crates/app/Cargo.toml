@@ -1,0 +1,31 @@
+[package]
+name = "hp-pdf-reader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "hp-pdf-reader"
+path = "src/main.rs"
+
+[dependencies]
+pdfcore = { path = "../pdfcore" }
+anyhow.workspace = true
+arboard.workspace = true
+bytemuck.workspace = true
+crossbeam-channel.workspace = true
+env_logger.workspace = true
+glyphon.workspace = true
+log.workspace = true
+pollster.workspace = true
+rfd.workspace = true
+wgpu.workspace = true
+windows.workspace = true
+winit.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
+
+[features]
+default = []
