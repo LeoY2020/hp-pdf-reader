@@ -7,6 +7,7 @@ mod app;
 mod cli;
 mod gpu;
 mod ui;
+mod view;
 mod win;
 
 fn main() -> anyhow::Result<()> {

@@ -269,8 +269,7 @@ pub struct ScrollState {
     pub visible: f32,
 }
 
-/// 竖直细滚动条：只做绘制与命中测试，滚动接入留给文档视图任务。
-#[allow(dead_code)]
+/// 竖直细滚动条：hover 变粗、可拖动，点击轨道按一屏翻页。
 pub struct ScrollBar {
     hover: f32,
     press: f32,
@@ -278,7 +277,6 @@ pub struct ScrollBar {
     grab: Option<f32>,
 }
 
-#[allow(dead_code)]
 impl ScrollBar {
     pub fn new() -> Self {
         Self {
@@ -311,6 +309,14 @@ impl ScrollBar {
 
         if hit && ui.input.pressed {
             self.active = true;
+            // 点中滑块本体：按抓取偏移拖动；点中空白轨道：上下翻一屏。
+            let on_thumb = cursor.1 >= thumb_y && cursor.1 <= thumb_y + thumb_h;
+            if !on_thumb {
+                let dir = if cursor.1 < thumb_y { -1.0 } else { 1.0 };
+                pos = (pos + dir * visible).clamp(0.0, 1.0);
+                response.changed = (pos - state.pos).abs() > 1e-4;
+                thumb_y = rect.y + pos * max_offset;
+            }
             self.grab = Some(cursor.1 - thumb_y);
         }
         if !ui.input.down {

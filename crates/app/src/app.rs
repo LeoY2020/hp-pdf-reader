@@ -1,16 +1,17 @@
-//! 应用外壳：命令行 → 文档 → 标题栏 / 命令栏 / 内容区 / 状态栏。
+//! 应用外壳：命令行 → 文档 → 标题栏 / 命令栏 / 侧栏 / 内容区 / 状态栏。
 //!
-//! 本任务只渲染**当前单页**（默认第 1 页）。连续滚动、文本层与搜索接入留给后续任务；
-//! 这里保证布局、DPI、缩放切换与事件循环是最终形态。
+//! 布局、DPI 与事件循环是最终形态：内容区承载连续滚动的 [`DocumentView`]，
+//! 左侧是可折叠的缩略图 [`Sidebar`]，两者都按 `scale_factor` 缩放。
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use pdfcore::{DocInfo, Engine, Event, PageSize};
+use pdfcore::{Engine, Event};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
@@ -19,22 +20,23 @@ use crate::gpu::{Align, GpuContext, Rect, Renderer, TextureHandle};
 use crate::ui::commandbar::{self, CommandBar, CommandBarAction, CommandBarState};
 use crate::ui::statusbar::{self, StatusBarState};
 use crate::ui::theme::{Color, Theme};
-use crate::ui::widgets::{info_bar, intersect, Button, InputState, Severity, UiContext};
+use crate::ui::widgets::{info_bar, Button, InputState, Severity, UiContext};
+use crate::view::document::{DocumentView, PageAlign, ZoomMode, SCROLLBAR_INSET};
+use crate::view::sidebar::Sidebar;
 use crate::win::{self, TitlebarCommand, TitlebarHit, WindowShell};
 
 /// worker 线程数。
 const WORKER_THREADS: usize = 4;
-/// 内容区四周留白（DIP）。
-const CONTENT_MARGIN: f32 = 24.0;
-/// 页面纹理的像素上限（极端缩放下按比例缩小，避免纹理过大）。
-const MAX_TARGET_PIXELS: f32 = 24.0 * 1024.0 * 1024.0;
-/// 100% 缩放对应的 DIP / pt（96 DPI / 72 pt）。
-const DIP_PER_PT: f32 = 96.0 / 72.0;
-/// 缩放倍率上下限（DIP / pt）。
-const MIN_FACTOR: f32 = 0.35;
-const MAX_FACTOR: f32 = 12.0;
 /// 页面纹理缓存预算。
 const TEXTURE_BUDGET: usize = 256 * 1024 * 1024;
+/// 单帧最多上传的页面纹理张数（大页面单独限流到 1 张）。
+const MAX_UPLOADS_PER_FRAME: usize = 2;
+/// 超过该像素数的页面单帧只上传一张，避免卡顿。
+const BIG_PAGE_PIXELS: u64 = 6_000_000;
+/// 事件队列上限。
+const MAX_QUEUED_EVENTS: usize = 64;
+/// 内容区四周留白（DIP），用于空状态与提示条。
+const CONTENT_MARGIN: f32 = 24.0;
 
 /// 启动事件循环。
 pub fn run() -> Result<()> {
@@ -55,46 +57,14 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// 缩放方式。
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Zoom {
-    /// 适应内容区宽度。
-    FitWidth,
-    /// 固定倍率（DIP / pt）。
-    Factor(f32),
-}
-
-impl Zoom {
-    /// 当前缩放倍率（DIP / pt）。
-    fn factor(self, page: PageSize, view_w_dip: f32) -> f32 {
-        match self {
-            Zoom::FitWidth => {
-                let avail = (view_w_dip - CONTENT_MARGIN * 2.0).max(80.0);
-                (avail / page.width.max(1.0)).clamp(MIN_FACTOR, MAX_FACTOR)
-            }
-            Zoom::Factor(f) => f.clamp(MIN_FACTOR, MAX_FACTOR),
-        }
-    }
-}
-
-/// 已渲染的页面位图。
-struct PageTexture {
-    handle: TextureHandle,
-    page: usize,
-}
-
 /// 打开的文档及其渲染状态。
 struct DocState {
     engine: Engine,
-    info: DocInfo,
     path: PathBuf,
-    page: usize,
-    texture: Option<PageTexture>,
-    /// 正在渲染的目标像素尺寸。
-    pending: Option<(u32, u32)>,
-    /// 渲染请求发出时间（用于统计耗时）。
-    requested_at: Option<Instant>,
+    /// 最近一次页面渲染耗时（毫秒）。
     render_ms: Option<f32>,
+    /// 本批请求的发起时刻（用于统计渲染耗时）。
+    requested_at: Option<Instant>,
 }
 
 impl DocState {
@@ -103,10 +73,6 @@ impl DocState {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("未命名.pdf")
-    }
-
-    fn page_size(&self, page: usize) -> Option<PageSize> {
-        self.info.pages.get(page).copied()
     }
 }
 
@@ -123,6 +89,7 @@ impl Layout {
     fn new(width_dip: f32, height_dip: f32) -> Self {
         let titlebar = Rect::new(0.0, 0.0, width_dip, win::TITLEBAR_HEIGHT);
         let commandbar = Rect::new(0.0, titlebar.bottom(), width_dip, commandbar::HEIGHT);
+        // 状态栏固定在窗口底部，内容区不得覆盖它。
         let status_h = statusbar::HEIGHT;
         let statusbar = Rect::new(
             0.0,
@@ -145,19 +112,6 @@ impl Layout {
     }
 }
 
-/// 计算页面渲染的目标像素尺寸（保持页面宽高比）。
-fn target_pixels(view_w_dip: f32, page: PageSize, zoom: Zoom, dpi: f32) -> (u32, u32) {
-    let factor = zoom.factor(page, view_w_dip);
-    let mut w = page.width.max(1.0) * factor * dpi;
-    let mut h = page.height.max(1.0) * factor * dpi;
-    if w * h > MAX_TARGET_PIXELS {
-        let k = (MAX_TARGET_PIXELS / (w * h)).sqrt();
-        w *= k;
-        h *= k;
-    }
-    (w.round().max(1.0) as u32, h.round().max(1.0) as u32)
-}
-
 struct App {
     cli: Cli,
     shell: Option<WindowShell>,
@@ -165,21 +119,27 @@ struct App {
     renderer: Option<Renderer>,
     theme: Theme,
     doc: Option<DocState>,
-    zoom: Zoom,
-    sidebar_open: bool,
+    view: DocumentView,
+    sidebar: Sidebar,
+    /// worker 回传但尚未处理的事件（受每帧上传预算限制）。
+    events: VecDeque<Event>,
     /// 内容区错误提示。
     error: Option<String>,
     commandbar: CommandBar,
     open_button: Button,
     input: InputState,
     modifiers: ModifiersState,
+    /// 中键拖动时上一次光标 y（DIP）。
+    drag_y: Option<f32>,
     start: Instant,
     last_frame: Instant,
     /// 下一次需要主动重绘的时刻（轮询渲染结果 / 光标闪烁）。
     next_tick: Option<Instant>,
     frame_samples: u32,
     frame_sum_ms: f32,
-    last_avg_ms: Option<f32>,
+    /// 最近一帧的可见页区间与请求数（--stats 输出）。
+    stats_visible: (usize, usize),
+    stats_requests: usize,
 }
 
 impl App {
@@ -192,19 +152,22 @@ impl App {
             renderer: None,
             theme: Theme::light(),
             doc: None,
-            zoom: Zoom::FitWidth,
-            sidebar_open: false,
+            view: DocumentView::new(),
+            sidebar: Sidebar::new(),
+            events: VecDeque::new(),
             error: None,
             commandbar: CommandBar::new(),
             open_button: Button::new("打开 PDF"),
             input: InputState::default(),
             modifiers: ModifiersState::default(),
+            drag_y: None,
             start: now,
             last_frame: now,
             next_tick: None,
             frame_samples: 0,
             frame_sum_ms: 0.0,
-            last_avg_ms: None,
+            stats_visible: (0, 0),
+            stats_requests: 0,
         }
     }
 
@@ -254,19 +217,33 @@ impl App {
             info.pages.len(),
             page + 1
         );
+
+        // 换文档：释放旧纹理，重置两个视图的页面数据。
+        let stale = self.view.set_pages(&info.pages);
+        self.release(stale);
+        let stale = self.sidebar.set_pages(&info.pages);
+        self.release(stale);
+        self.events.clear();
         self.doc = Some(DocState {
             engine,
-            info,
             path,
-            page,
-            texture: None,
-            pending: None,
-            requested_at: None,
             render_ms: None,
+            requested_at: None,
         });
+        self.view.jump_to_page(page, PageAlign::Top);
         self.error = None;
         self.request_redraw();
         Ok(())
+    }
+
+    /// 释放纹理句柄。
+    fn release(&mut self, handles: Vec<TextureHandle>) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        for handle in handles {
+            renderer.textures_mut().remove(handle);
+        }
     }
 
     /// 弹出系统文件对话框选择 PDF。
@@ -289,182 +266,139 @@ impl App {
         }
     }
 
-    fn page_count(&self) -> usize {
-        self.doc
-            .as_ref()
-            .map(|doc| doc.info.pages.len())
-            .unwrap_or(0)
-    }
-
-    fn current_page(&self) -> usize {
-        self.doc.as_ref().map(|doc| doc.page).unwrap_or(0)
-    }
-
-    /// 当前缩放倍率（DIP / pt）。
-    fn zoom_factor(&self) -> f32 {
-        let scale = self.shell.as_ref().map(|shell| shell.scale).unwrap_or(1.0);
-        let view_w = self
-            .shell
-            .as_ref()
-            .map(|shell| shell.size.width as f32 / scale)
-            .unwrap_or(1024.0);
-        let page = self
-            .doc
-            .as_ref()
-            .and_then(|doc| doc.page_size(doc.page))
-            .unwrap_or(PageSize {
-                width: 612.0,
-                height: 792.0,
-            });
-        self.zoom.factor(page, view_w)
-    }
-
-    /// 缩放百分比（100% = 96 DPI 下的 1 pt）。
-    fn zoom_percent(&self) -> f32 {
-        self.zoom_factor() / DIP_PER_PT * 100.0
-    }
-
-    fn set_zoom_factor(&mut self, factor: f32) {
-        self.zoom = Zoom::Factor(factor.clamp(MIN_FACTOR, MAX_FACTOR));
-    }
-
-    fn goto_page(&mut self, page: usize) {
-        let Some(doc) = self.doc.as_mut() else {
+    /// 把 worker 事件搬到本地队列（不在此处上传纹理）。
+    fn drain_events(&mut self) {
+        let Some(doc) = &self.doc else {
             return;
         };
-        let last = doc.info.pages.len().saturating_sub(1);
-        let page = page.min(last);
-        if doc.page != page {
-            doc.page = page;
-            doc.texture = None;
-            doc.pending = None;
-            self.request_redraw();
+        while self.events.len() < MAX_QUEUED_EVENTS {
+            let Some(event) = doc.engine.try_recv() else {
+                break;
+            };
+            self.events.push_back(event);
         }
     }
 
-    /// 按当前布局请求页面位图（同一时间只保留一个在飞的请求）。
-    fn sync_request(&mut self) {
-        let Some(shell) = &self.shell else {
-            return;
-        };
-        let view_w_dip = shell.size.width as f32 / shell.scale;
-        let dpi = shell.scale;
-        let zoom = self.zoom;
-        // 已渲染位图的（页码, 宽, 高）；从纹理仓库读取，避免重复保存尺寸。
-        let mut current: Option<(usize, u32, u32)> = None;
-        if let Some(doc) = &self.doc {
-            if let Some(tex) = &doc.texture {
-                if let Some(renderer) = &self.renderer {
-                    if let Some(entry) = renderer.textures().get(tex.handle) {
-                        current = Some((tex.page, entry.width, entry.height));
+    /// 处理队列中的事件；页面纹理上传受每帧预算限制。返回本帧上传张数。
+    fn process_events(&mut self, now: Instant) -> usize {
+        let mut uploaded = 0usize;
+        while let Some(event) = self.events.front() {
+            let is_page = matches!(event, Event::PageRendered { .. });
+            if is_page {
+                let big = matches!(
+                    event,
+                    Event::PageRendered {
+                        width,
+                        height,
+                        ..
+                    } if u64::from(*width) * u64::from(*height) > BIG_PAGE_PIXELS
+                );
+                let budget = if big { 1 } else { MAX_UPLOADS_PER_FRAME };
+                if uploaded >= budget {
+                    break;
+                }
+            }
+            let Some(event) = self.events.pop_front() else {
+                break;
+            };
+            match event {
+                Event::PageRendered {
+                    page,
+                    width,
+                    height,
+                    bgra,
+                } => {
+                    let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut())
+                    else {
+                        continue;
+                    };
+                    let Some(handle) = renderer.upload_bgra(gpu, width, height, &bgra) else {
+                        continue;
+                    };
+                    if let Some(stale) = self.view.on_page_texture(page, handle, width) {
+                        renderer.textures_mut().remove(stale);
+                    }
+                    uploaded += 1;
+                    let elapsed = self
+                        .doc
+                        .as_mut()
+                        .and_then(|doc| doc.requested_at.take())
+                        .map(|at| now.saturating_duration_since(at).as_secs_f32() * 1000.0);
+                    if let Some(doc) = self.doc.as_mut() {
+                        doc.render_ms = elapsed;
+                    }
+                    log::debug!("第 {} 页渲染完成：{width}×{height}", page + 1);
+                }
+                Event::ThumbRendered {
+                    page,
+                    width,
+                    height,
+                    bgra,
+                } => {
+                    let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut())
+                    else {
+                        continue;
+                    };
+                    let Some(handle) = renderer.upload_bgra(gpu, width, height, &bgra) else {
+                        continue;
+                    };
+                    if let Some(stale) = self.sidebar.on_thumb(page, handle, width) {
+                        renderer.textures_mut().remove(stale);
                     }
                 }
+                Event::TextExtracted { .. } => {}
+                Event::Failed { page, message } => {
+                    log::error!("渲染失败（page={page:?}）：{message}");
+                    self.error = Some(message);
+                }
             }
         }
-        let Some(doc) = self.doc.as_mut() else {
-            return;
-        };
-        let Some(page) = doc.page_size(doc.page) else {
-            return;
-        };
-
-        let target = target_pixels(view_w_dip, page, zoom, dpi);
-        if doc.pending == Some(target) {
-            return;
-        }
-        if let Some((index, width, height)) = current {
-            if index == doc.page && (width, height) == target {
-                doc.pending = None;
-                return;
-            }
-        }
-        // 尺寸 / 页码变化：递增 epoch，worker 会丢弃过期请求。
-        let epoch = doc.engine.bump_epoch();
-        doc.engine.request_page(doc.page, target.0, target.1, epoch);
-        log::debug!(
-            "请求渲染第 {} 页：{}×{}（epoch={epoch}）",
-            doc.page + 1,
-            target.0,
-            target.1
-        );
-        doc.pending = Some(target);
-        doc.requested_at = Some(Instant::now());
+        uploaded
     }
 
-    /// 取空 worker 事件队列，返回是否接收到了新的页面位图。
-    fn poll_engine(&mut self) -> bool {
-        let mut events = Vec::new();
-        if let Some(doc) = &self.doc {
-            while let Some(event) = doc.engine.try_recv() {
-                events.push(event);
-            }
+    /// 按当前布局与缩放向引擎发出页面 / 缩略图请求。
+    fn request_textures(&mut self, now: Instant) {
+        if self.doc.is_none() {
+            return;
         }
-        let mut received = false;
-        for event in events {
-            received |= self.handle_event(event);
+        // 纹理可能被 LRU 淘汰：先清掉落空的句柄，再重新请求。
+        {
+            let renderer = self.renderer.as_ref();
+            let alive = |handle: TextureHandle| {
+                renderer.is_some_and(|renderer| renderer.textures().get(handle).is_some())
+            };
+            self.view.prune(&alive);
+            self.sidebar.prune(&alive);
         }
-        received
-    }
 
-    fn handle_event(&mut self, event: Event) -> bool {
-        match event {
-            Event::PageRendered {
-                page,
-                width,
-                height,
-                bgra,
-            } => {
-                let Some(doc) = self.doc.as_mut() else {
-                    return false;
-                };
-                if page != doc.page {
-                    return false;
-                }
-                let render_ms = doc
-                    .requested_at
-                    .take()
-                    .map(|at| at.elapsed().as_secs_f32() * 1000.0);
-                let Some(gpu) = self.gpu.as_ref() else {
-                    return false;
-                };
-                let Some(renderer) = self.renderer.as_mut() else {
-                    return false;
-                };
-                let Some(handle) = renderer.upload_bgra(gpu, width, height, &bgra) else {
-                    doc.pending = None;
-                    return false;
-                };
-                let old = doc.texture.replace(PageTexture { handle, page });
-                if let Some(old) = old {
-                    renderer.textures_mut().remove(old.handle);
-                }
-                doc.render_ms = render_ms;
-                doc.pending = None;
-                log::debug!("第 {} 页渲染完成：{width}×{height}", page + 1);
-                true
-            }
-            Event::Failed { page, message } => {
-                if let Some(doc) = self.doc.as_mut() {
-                    doc.pending = None;
-                }
-                log::error!("渲染失败（page={page:?}）：{message}");
-                self.error = Some(message);
-                true
-            }
-            Event::ThumbRendered { .. } | Event::TextExtracted { .. } => false,
-        }
-    }
+        self.stats_visible = self.view.visible_range();
 
-    /// 光标是否落在窗口装饰区域（标题栏 / 命令栏 / 状态栏）。
-    fn in_chrome(&self, pos: (f32, f32)) -> bool {
-        let Some(shell) = &self.shell else {
-            return false;
+        let requests = self.view.plan_requests(now);
+        let thumbs = self.sidebar.plan_requests(now);
+        let count = requests.len();
+        if count > 0 {
+            log::debug!("请求页面纹理 {count} 张");
+        }
+        self.stats_requests = count;
+
+        let Some(doc) = &self.doc else {
+            return;
         };
-        let scale = shell.scale;
-        let height = shell.size.height as f32;
-        let chrome_bottom = (win::TITLEBAR_HEIGHT + commandbar::HEIGHT) * scale;
-        let status_top = height - statusbar::HEIGHT * scale;
-        pos.1 < chrome_bottom || pos.1 >= status_top
+        let epoch = doc.engine.current_epoch();
+        for request in requests {
+            doc.engine
+                .request_page(request.page, request.width, request.height, epoch);
+        }
+        for thumb in thumbs {
+            doc.engine.request_thumb(thumb.page, thumb.width, epoch);
+        }
+        if count > 0 || !thumbs.is_empty() {
+            if let Some(doc) = self.doc.as_mut() {
+                if doc.requested_at.is_none() {
+                    doc.requested_at = Some(now);
+                }
+            }
+        }
     }
 
     fn redraw(&mut self) {
@@ -477,41 +411,76 @@ impl App {
         self.last_frame = now;
         let time = now.duration_since(self.start).as_secs_f32();
 
-        // 1) 吸收渲染结果，2) 按需要请求新的位图。
-        self.poll_engine();
-        self.sync_request();
-
-        // 绘制前先把不依赖 &mut Renderer 的状态取出来，避免借用冲突。
-        let (scale, window) = match &self.shell {
-            Some(shell) => (shell.scale, shell.window.clone()),
-            None => return,
+        let Some(shell) = &self.shell else {
+            return;
         };
-        let layout = Layout::new(
-            window.inner_size().width as f32 / scale,
-            window.inner_size().height as f32 / scale,
+        let scale = shell.scale;
+        let window = shell.window.clone();
+        let size = window.inner_size();
+        let layout = Layout::new(size.width as f32 / scale, size.height as f32 / scale);
+
+        // 1) 布局：侧栏宽度 → 内容区（右侧给滚动条留 16dip）。
+        self.sidebar.set_area(layout.content, scale);
+        let sidebar_w = self.sidebar.width();
+        let content = Rect::new(
+            layout.content.x + sidebar_w,
+            layout.content.y,
+            (layout.content.w - sidebar_w - SCROLLBAR_INSET).max(80.0),
+            layout.content.h,
         );
+        self.view.set_viewport(content, scale);
+
+        // 2) 吸收渲染结果（受每帧上传预算限制）。
+        self.drain_events();
+        let uploaded = self.process_events(now);
+        let backlog = !self.events.is_empty();
+
+        // 3) 推进动画；分辨率等级变化时递增 epoch，让 worker 丢弃过期请求。
+        let animating_view = self.view.update(dt, now);
+        let animating_sidebar = self.sidebar.update(dt);
+        let animating = animating_view || animating_sidebar;
+        if self.view.take_epoch_bump() {
+            if let Some(doc) = &self.doc {
+                doc.engine.bump_epoch();
+            }
+        }
+        self.sidebar.set_current(self.view.current_page());
+
+        // 4) 请求纹理。
+        self.request_textures(now);
+
+        // 5) 绘制。
         let (titlebar_layout, titlebar_hover, maximized) = match &self.shell {
             Some(shell) => (shell.layout(), shell.titlebar.hover, shell.maximized),
             None => return,
         };
-        let title = self.title_text().to_owned();
-        let page = self.current_page();
-        let page_count = self.page_count();
-        let zoom_percent = self.zoom_percent();
+        let title = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.title().to_owned())
+            .unwrap_or_else(|| win::TITLE.to_owned());
+        let page = self.view.current_page();
+        let page_count = self.view.page_count();
+        let has_doc = self.doc.is_some();
+        // 没有文档时不显示视图内部默认缩放（避免出现无意义的 149%）。
+        let zoom_percent = if has_doc {
+            self.view.zoom_percent()
+        } else {
+            100.0
+        };
+        let sidebar_open = self.sidebar.is_open();
         let render_ms = self.doc.as_ref().and_then(|doc| doc.render_ms);
-        let show_stats = self.cli.stats;
-        let theme = self.theme;
 
         let (Some(gpu), Some(renderer)) = (self.gpu.as_mut(), self.renderer.as_mut()) else {
             return;
         };
-        let sidebar_open = self.sidebar_open;
-        let has_doc = self.doc.is_some();
+        let theme = self.theme;
         // 输入边沿只消费一次：先取快照，再清掉 pressed / released。
         let input = self.input;
         self.input.pressed = false;
         self.input.released = false;
-        let (events, open_clicked, animating) = {
+
+        let (events, open_clicked, sidebar_clicked, animating_ui) = {
             let mut ui = UiContext {
                 renderer,
                 theme: &theme,
@@ -544,14 +513,28 @@ impl App {
             };
             let events = self.commandbar.show(&mut ui, layout.commandbar, &bar_state);
 
-            // 内容区。
-            let open_clicked = draw_content(
-                &mut ui,
-                layout.content,
-                self.doc.as_ref(),
-                &self.error,
-                &mut self.open_button,
-            );
+            // 侧栏（在内容区左侧）。
+            let sidebar_clicked = self.sidebar.draw(&mut ui);
+
+            // 内容区：空状态 / 错误提示 / 连续滚动页面。
+            let open_clicked = if has_doc {
+                self.view.draw(&mut ui);
+                false
+            } else {
+                draw_empty(&mut ui, layout.content, &self.error, &mut self.open_button)
+            };
+            if has_doc {
+                if let Some(message) = &self.error {
+                    let width = (layout.content.w - CONTENT_MARGIN * 2.0).clamp(200.0, 640.0);
+                    let bar = Rect::new(
+                        layout.content.x + sidebar_w + CONTENT_MARGIN,
+                        layout.content.y + CONTENT_MARGIN,
+                        width,
+                        44.0,
+                    );
+                    info_bar(&mut ui, bar, message, Severity::Error);
+                }
+            }
 
             // 状态栏。
             let status = StatusBarState {
@@ -559,16 +542,16 @@ impl App {
                 page,
                 page_count,
                 zoom_percent,
-                render_ms: if show_stats { render_ms } else { None },
+                render_ms: if self.cli.stats { render_ms } else { None },
             };
             statusbar::show(&mut ui, layout.statusbar, &status);
 
-            let animating = ui.animating;
+            let animating_ui = ui.animating;
             ui.renderer.prepare(gpu);
             if let Err(err) = ui.renderer.present(gpu, &window) {
                 log::error!("提交帧失败：{err:#}");
             }
-            (events, open_clicked, animating)
+            (events, open_clicked, sidebar_clicked, animating_ui)
         };
 
         // 交互动作在绘制结束后统一处理，避免借用冲突。
@@ -583,61 +566,55 @@ impl App {
             self.pick_file();
             window.request_redraw();
         }
+        if let Some(page) = sidebar_clicked {
+            // 侧栏点选：目标页居中，视觉上更稳。
+            self.view.scroll_to_page(page, PageAlign::Center);
+            window.request_redraw();
+        }
 
-        // 决定下一次主动重绘的时刻。
-        let pending = self
-            .doc
-            .as_ref()
-            .map(|doc| doc.pending.is_some())
-            .unwrap_or(false);
-        self.next_tick = if pending {
+        // 决定下一次主动重绘的时刻：有任务在飞就短轮询，否则完全休眠。
+        let busy = backlog
+            || uploaded > 0
+            || self.view.has_pending()
+            || self.sidebar.has_pending()
+            || animating
+            || animating_ui;
+        self.next_tick = if busy {
             Some(Instant::now() + Duration::from_millis(16))
         } else if self.commandbar.search_focused() {
-            // 光标闪烁：500ms 一次足够。
             Some(Instant::now() + Duration::from_millis(500))
         } else {
             None
         };
-        if animating {
+        if animating || animating_ui {
             window.request_redraw();
         }
 
-        self.record_stats(started);
-    }
-
-    fn title_text(&self) -> &str {
-        self.doc
-            .as_ref()
-            .map(|doc| doc.title())
-            .unwrap_or(win::TITLE)
+        self.record_stats(started, uploaded);
     }
 
     fn apply_action(&mut self, action: CommandBarAction) {
+        let now = Instant::now();
         match action {
-            CommandBarAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            CommandBarAction::ToggleSidebar => self.sidebar.toggle(),
             CommandBarAction::Open => self.pick_file(),
             CommandBarAction::PrevPage => {
-                let page = self.current_page().saturating_sub(1);
-                self.goto_page(page);
+                let page = self.view.current_page().saturating_sub(1);
+                self.view.scroll_to_page(page, PageAlign::Top);
             }
             CommandBarAction::NextPage => {
-                let page = self.current_page() + 1;
-                self.goto_page(page);
+                let page = self.view.current_page() + 1;
+                self.view.scroll_to_page(page, PageAlign::Top);
             }
-            CommandBarAction::ZoomOut => {
-                let factor = self.zoom_factor() / 1.25;
-                self.set_zoom_factor(factor);
-            }
-            CommandBarAction::ZoomIn => {
-                let factor = self.zoom_factor() * 1.25;
-                self.set_zoom_factor(factor);
-            }
-            CommandBarAction::FitWidth => self.zoom = Zoom::FitWidth,
+            CommandBarAction::ZoomOut => self.view.zoom_step(-1, now),
+            CommandBarAction::ZoomIn => self.view.zoom_step(1, now),
+            CommandBarAction::FitWidth => self.view.set_zoom_mode(ZoomMode::FitWidth),
+            CommandBarAction::FitPage => self.view.set_zoom_mode(ZoomMode::FitPage),
         }
     }
 
-    /// `--stats`：每 60 帧打印一次帧耗时滚动平均。
-    fn record_stats(&mut self, started: Instant) {
+    /// `--stats`：每 60 帧打印一次帧耗时滚动平均、纹理缓存与可见页信息。
+    fn record_stats(&mut self, started: Instant, uploaded: usize) {
         if !self.cli.stats {
             return;
         }
@@ -650,7 +627,6 @@ impl App {
         let avg = self.frame_sum_ms / self.frame_samples as f32;
         self.frame_samples = 0;
         self.frame_sum_ms = 0.0;
-        self.last_avg_ms = Some(avg);
         let cache = self
             .renderer
             .as_ref()
@@ -668,9 +644,14 @@ impl App {
                 }
             })
             .unwrap_or_default();
+        let (first, last) = self.stats_visible;
         println!(
-            "frame: {avg:.2} ms（约 {:.0} fps） | {cache}",
-            1000.0 / avg.max(0.01)
+            "frame: {avg:.2} ms（约 {:.0} fps） | {cache} | 可见页 {}..{} | 本帧请求 {} 页 / 上传 {uploaded} 张 | 缩放 {:.0}%",
+            1000.0 / avg.max(0.01),
+            first + 1,
+            last + 1,
+            self.stats_requests,
+            self.view.zoom_percent()
         );
     }
 
@@ -691,6 +672,18 @@ impl App {
                 }
                 Key::Character(text) if text.eq_ignore_ascii_case("o") => {
                     self.pick_file();
+                    return false;
+                }
+                Key::Character(text) if text == "=" || text == "+" => {
+                    self.apply_action(CommandBarAction::ZoomIn);
+                    return false;
+                }
+                Key::Character(text) if text == "-" => {
+                    self.apply_action(CommandBarAction::ZoomOut);
+                    return false;
+                }
+                Key::Character(text) if text == "0" => {
+                    self.apply_action(CommandBarAction::FitWidth);
                     return false;
                 }
                 _ => {}
@@ -718,26 +711,47 @@ impl App {
             return false;
         }
 
+        // 滚动 / 翻页全部走视图的同一条动画路径。
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => return true,
-            Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::ArrowRight) => {
-                let page = self.current_page() + 1;
-                self.goto_page(page);
+            Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => {
+                self.view.page_step(1);
             }
-            Key::Named(NamedKey::PageUp) | Key::Named(NamedKey::ArrowLeft) => {
-                let page = self.current_page().saturating_sub(1);
-                self.goto_page(page);
+            Key::Named(NamedKey::PageUp) => self.view.page_step(-1),
+            Key::Named(NamedKey::Home) => self.view.scroll_home(),
+            Key::Named(NamedKey::End) => self.view.scroll_end(),
+            Key::Named(NamedKey::ArrowDown) => self.view.line_step(1),
+            Key::Named(NamedKey::ArrowUp) => self.view.line_step(-1),
+            Key::Named(NamedKey::ArrowRight) => {
+                let page = self.view.current_page() + 1;
+                self.view.scroll_to_page(page, PageAlign::Top);
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                let page = self.view.current_page().saturating_sub(1);
+                self.view.scroll_to_page(page, PageAlign::Top);
             }
             _ => {}
         }
         false
     }
 
-    /// 鼠标左键：更新输入状态，并把标题栏交互交给 `WindowShell`。
+    /// 鼠标按键：更新输入状态，并把标题栏交互交给 `WindowShell`。
     fn on_mouse(&mut self, state: ElementState, button: MouseButton, event_loop: &ActiveEventLoop) {
-        if button != MouseButton::Left {
-            return;
+        match button {
+            MouseButton::Middle => {
+                // 中键拖动：与滚轮 / 方向键同一条滚动路径。
+                let cursor = self.cursor_dip();
+                match state {
+                    ElementState::Pressed => self.drag_y = Some(cursor.1),
+                    ElementState::Released => self.drag_y = None,
+                }
+                self.request_redraw();
+                return;
+            }
+            MouseButton::Left => {}
+            _ => return,
         }
+
         match state {
             ElementState::Pressed => {
                 self.input.down = true;
@@ -791,6 +805,49 @@ impl App {
         }
         self.request_redraw();
     }
+
+    /// 光标位置（DIP）。
+    fn cursor_dip(&self) -> (f32, f32) {
+        let scale = self.shell.as_ref().map(|shell| shell.scale).unwrap_or(1.0);
+        (self.input.cursor.0 / scale, self.input.cursor.1 / scale)
+    }
+
+    /// 滚轮：普通滚动内容区 / 侧栏，Ctrl+滚轮以光标为锚点缩放。
+    fn on_wheel(&mut self, delta: MouseScrollDelta) {
+        let now = Instant::now();
+        let ctrl = self.modifiers.control_key();
+        let cursor = self.cursor_dip();
+        if ctrl {
+            let factor = match delta {
+                MouseScrollDelta::LineDelta(_, y) => 1.1_f32.powf(y),
+                MouseScrollDelta::PixelDelta(pos) => 1.1_f32.powf(pos.y as f32 / 120.0),
+            };
+            if factor.is_finite() && (factor - 1.0).abs() > f32::EPSILON {
+                self.view.zoom_at(factor, cursor, now);
+            }
+            self.request_redraw();
+            return;
+        }
+        match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                let sidebar = self.sidebar.rect();
+                let in_sidebar = self.sidebar.is_open()
+                    && cursor.0 >= sidebar.x
+                    && cursor.0 < sidebar.right()
+                    && cursor.1 >= sidebar.y
+                    && cursor.1 < sidebar.bottom();
+                if in_sidebar {
+                    self.sidebar.scroll_wheel(y);
+                } else {
+                    self.view.scroll_wheel(y);
+                }
+            }
+            MouseScrollDelta::PixelDelta(pos) => {
+                self.view.scroll_wheel_pixels(pos.y as f32);
+            }
+        }
+        self.request_redraw();
+    }
 }
 
 impl ApplicationHandler for App {
@@ -837,28 +894,31 @@ impl ApplicationHandler for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x as f32, position.y as f32);
-                let previous = self.input.cursor;
                 self.input.cursor = pos;
-                let titlebar_changed = self
-                    .shell
-                    .as_mut()
-                    .map(|shell| shell.cursor_moved(pos))
-                    .unwrap_or(false);
-                // 只有落在装饰区域（或刚从装饰区域移出）时才需要重绘。
-                if titlebar_changed || self.in_chrome(previous) || self.in_chrome(pos) {
-                    self.request_redraw();
+                // 中键拖动中：同步滚动。
+                if self.drag_y.is_some() {
+                    let cursor = self.cursor_dip();
+                    if let Some(last) = self.drag_y {
+                        let dy = cursor.1 - last;
+                        self.drag_y = Some(cursor.1);
+                        if dy != 0.0 {
+                            self.view.drag_scroll(dy);
+                        }
+                    }
                 }
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.cursor_moved(pos);
+                }
+                // 内容区滚动条 / 侧栏都有 hover 反馈，移动即重绘。
+                self.request_redraw();
             }
             WindowEvent::CursorLeft { .. } => {
-                let changed = self
-                    .shell
-                    .as_mut()
-                    .map(|shell| shell.cursor_left())
-                    .unwrap_or(false);
-                if changed {
-                    self.request_redraw();
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.cursor_left();
                 }
+                self.request_redraw();
             }
+            WindowEvent::MouseWheel { delta, .. } => self.on_wheel(delta),
             WindowEvent::MouseInput { state, button, .. } => {
                 self.on_mouse(state, button, event_loop);
             }
@@ -885,19 +945,18 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
-        // 有渲染任务在飞或搜索框聚焦（光标闪烁）时按需轮询，其余时间完全休眠。
+        // 有任务在飞时按需唤醒，其余时间完全休眠。
         let Some(tick) = self.next_tick else {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         };
-        if tick > Instant::now() {
+        let now = Instant::now();
+        if tick > now {
             event_loop.set_control_flow(ControlFlow::WaitUntil(tick));
             return;
         }
         self.next_tick = None;
-        if self.poll_engine() {
-            self.request_redraw();
-        }
+        self.request_redraw();
         event_loop.set_control_flow(ControlFlow::Wait);
     }
 }
@@ -971,17 +1030,15 @@ fn draw_titlebar(
     }
 }
 
-/// 内容区：空状态 / 错误提示 / 页面位图。返回「打开 PDF」是否被点击。
-fn draw_content(
+/// 空状态：图标 + 说明 + 「打开 PDF」按钮（含错误提示条）。
+fn draw_empty(
     ui: &mut UiContext,
     rect: Rect,
-    doc: Option<&DocState>,
     error: &Option<String>,
     open_button: &mut Button,
 ) -> bool {
     let theme = ui.theme;
 
-    // 错误提示条（浮动在内容区顶部）。
     if let Some(message) = error {
         let width = (rect.w - CONTENT_MARGIN * 2.0).clamp(200.0, 640.0);
         let bar = Rect::new(
@@ -993,123 +1050,40 @@ fn draw_content(
         info_bar(ui, bar, message, Severity::Error);
     }
 
-    let Some(doc) = doc else {
-        // 空状态：图标 + 说明 + 打开按钮。
-        let icon_size = 48.0;
-        let center_y = rect.y + rect.h * 0.42;
-        let icon_rect = Rect::new(
-            rect.x + (rect.w - icon_size) * 0.5,
-            center_y - icon_size,
-            icon_size,
-            icon_size,
-        );
-        ui.renderer.draw_icon(
-            '\u{E8E5}',
-            ui.rect(icon_rect),
-            ui.px(icon_size),
-            theme.text_secondary,
-        );
-        let text_rect = Rect::new(
-            rect.x + 24.0,
-            center_y + 8.0,
-            (rect.w - 48.0).max(80.0),
-            28.0,
-        );
-        ui.renderer.draw_text(
-            "打开一个 PDF 文件开始阅读",
-            ui.rect(text_rect),
-            ui.px(theme.fonts.subtitle),
-            400,
-            theme.text_secondary,
-            Align::Center,
-            true,
-        );
-        let button = Rect::new(
-            rect.x + (rect.w - 120.0) * 0.5,
-            text_rect.bottom() + 16.0,
-            120.0,
-            32.0,
-        );
-        return open_button.show(ui, button).clicked;
-    };
-
-    let Some(texture) = &doc.texture else {
-        let hint = Rect::new(rect.x, rect.y + rect.h * 0.45, rect.w, 24.0);
-        ui.renderer.draw_text(
-            "正在渲染页面…",
-            ui.rect(hint),
-            ui.px(theme.fonts.body),
-            400,
-            theme.text_secondary,
-            Align::Center,
-            false,
-        );
-        return false;
-    };
-    let Some((tex_w, tex_h)) = ui
-        .renderer
-        .textures()
-        .get(texture.handle)
-        .map(|entry| (entry.width, entry.height))
-    else {
-        return false;
-    };
-
-    // 按物理像素 1:1 绘制（纹理已是目标分辨率），超出内容区时用 UV 裁剪。
-    let page_w = tex_w as f32 / ui.scale;
-    let page_h = tex_h as f32 / ui.scale;
-    let padded = rect.inset(CONTENT_MARGIN);
-    let avail_h = padded.h.max(0.0);
-    let x = rect.x + (rect.w - page_w) * 0.5;
-    let y = if page_h <= avail_h {
-        rect.y + CONTENT_MARGIN + (avail_h - page_h) * 0.5
-    } else {
-        rect.y + CONTENT_MARGIN
-    };
-    let full = Rect::new(x, y, page_w, page_h);
-    let visible = intersect(full, rect);
-    if visible.w < 1.0 || visible.h < 1.0 {
-        return false;
-    }
-
-    let whole = (visible.w - full.w).abs() < 0.5 && (visible.h - full.h).abs() < 0.5;
-    let radius = ui.px(theme.radii.medium);
-    if whole {
-        // 完整可见：白色纸张 + 两层柔和阴影 + 圆角。
-        ui.renderer.draw_shadow(
-            ui.rect(full),
-            radius,
-            ui.px(10.0),
-            0.0,
-            (0.0, ui.px(2.0)),
-            theme.shadow.with_alpha(0x14),
-        );
-        ui.renderer.draw_shadow(
-            ui.rect(full),
-            radius,
-            ui.px(28.0),
-            0.0,
-            (0.0, ui.px(10.0)),
-            theme.shadow.with_alpha(0x1A),
-        );
-        ui.renderer.draw_rect(ui.rect(full), radius, Color::WHITE);
-        ui.renderer.draw_image(
-            texture.handle,
-            ui.rect(full),
-            [0.0, 0.0, 1.0, 1.0],
-            1.0,
-            radius,
-        );
-    } else {
-        let uv = [
-            (visible.x - full.x) / full.w.max(1.0),
-            (visible.y - full.y) / full.h.max(1.0),
-            (visible.right() - full.x) / full.w.max(1.0),
-            (visible.bottom() - full.y) / full.h.max(1.0),
-        ];
-        ui.renderer.draw_rect(ui.rect(visible), 0.0, Color::WHITE);
-        ui.renderer
-            .draw_image(texture.handle, ui.rect(visible), uv, 1.0, 0.0);
-    }
-    false
+    let icon_size = 48.0;
+    let center_y = rect.y + rect.h * 0.42;
+    let icon_rect = Rect::new(
+        rect.x + (rect.w - icon_size) * 0.5,
+        center_y - icon_size,
+        icon_size,
+        icon_size,
+    );
+    ui.renderer.draw_icon(
+        '\u{E8E5}',
+        ui.rect(icon_rect),
+        ui.px(icon_size),
+        theme.text_secondary,
+    );
+    let text_rect = Rect::new(
+        rect.x + 24.0,
+        center_y + 8.0,
+        (rect.w - 48.0).max(80.0),
+        28.0,
+    );
+    ui.renderer.draw_text(
+        "打开一个 PDF 文件开始阅读",
+        ui.rect(text_rect),
+        ui.px(theme.fonts.subtitle),
+        400,
+        theme.text_secondary,
+        Align::Center,
+        true,
+    );
+    let button = Rect::new(
+        rect.x + (rect.w - 120.0) * 0.5,
+        text_rect.bottom() + 16.0,
+        120.0,
+        32.0,
+    );
+    open_button.show(ui, button).clicked
 }

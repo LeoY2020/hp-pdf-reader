@@ -45,6 +45,7 @@ pub enum CommandBarAction {
     ZoomOut,
     ZoomIn,
     FitWidth,
+    FitPage,
 }
 
 /// 一帧的交互结果。
@@ -63,6 +64,7 @@ pub struct CommandBar {
     zoom_out: IconButton,
     zoom_in: IconButton,
     fit_width: IconButton,
+    fit_page: IconButton,
     search: TextBox,
     tooltip: Tooltip,
     /// 搜索框在本帧的位置（DIP），用于点击外部失焦。
@@ -79,6 +81,7 @@ impl CommandBar {
             zoom_out: IconButton::new('\u{E71F}'),
             zoom_in: IconButton::new('\u{E8A3}'),
             fit_width: IconButton::new('\u{E9A6}'),
+            fit_page: IconButton::new('\u{E7C4}'),
             search: TextBox::new("搜索 Ctrl+F").icon('\u{E721}'),
             tooltip: Tooltip::new(),
             search_rect: Rect::default(),
@@ -253,6 +256,18 @@ impl CommandBar {
         }
         if response.clicked {
             events.action = Some(CommandBarAction::FitWidth);
+        }
+        x += BUTTON + GAP;
+
+        // 适应页面
+        self.fit_page.set_enabled(state.has_doc);
+        slot = Rect::new(x, button_y, BUTTON, BUTTON);
+        let response = self.fit_page.show(ui, slot);
+        if response.hovered {
+            tip = Some((slot, "适应页面"));
+        }
+        if response.clicked {
+            events.action = Some(CommandBarAction::FitPage);
         }
         x += BUTTON;
 

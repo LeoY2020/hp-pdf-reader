@@ -11,6 +11,14 @@ use super::{InstanceBuffer, ScreenUniform};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureHandle(u32);
 
+impl TextureHandle {
+    /// 仅测试用：构造一个不与仓库关联的句柄。
+    #[cfg(test)]
+    pub fn test(id: u32) -> Self {
+        Self(id)
+    }
+}
+
 /// 纹理实例。
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -106,7 +114,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 /// 一张已上传的纹理。
 pub struct TextureEntry {
+    /// 纹理尺寸（调试与统计用）。
+    #[allow(dead_code)]
     pub width: u32,
+    #[allow(dead_code)]
     pub height: u32,
     pub bytes: usize,
     /// 持有纹理本体，避免视图悬垂。
