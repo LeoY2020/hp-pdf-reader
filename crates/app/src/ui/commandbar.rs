@@ -37,6 +37,8 @@ pub struct CommandBarState {
     pub has_doc: bool,
     /// 搜索命中计数：(当前序号 1 起，0 表示无命中；总数)；`None` 表示未在搜索。
     pub search_hits: Option<(usize, usize)>,
+    /// 整窗矩形（DIP）：悬浮提示的可用范围。
+    pub window: Rect,
 }
 
 /// 命令栏产生的动作。
@@ -346,8 +348,10 @@ impl CommandBar {
 
         // 悬浮提示（同一帧只显示最后一个 hover 的控件）。
         match tip {
-            Some((anchor, text)) => self.tooltip.show(ui, anchor, rect, true, text),
-            None => self.tooltip.show(ui, Rect::default(), rect, false, ""),
+            Some((anchor, text)) => self.tooltip.show(ui, anchor, state.window, true, text),
+            None => self
+                .tooltip
+                .show(ui, Rect::default(), state.window, false, ""),
         }
 
         events

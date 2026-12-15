@@ -200,6 +200,34 @@ impl Renderer {
         self.draw_overlay_rect_with_border(rect, radius, color, 0.0, Color::TRANSPARENT);
     }
 
+    /// 叠加层阴影：与叠加层矩形同批次（页面位图之上），用于悬浮提示的轻微投影。
+    pub fn draw_overlay_shadow(
+        &mut self,
+        rect: Rect,
+        radius: f32,
+        blur: f32,
+        spread: f32,
+        offset: (f32, f32),
+        color: Color,
+    ) {
+        let expand = blur + spread;
+        let expanded = Rect::new(
+            rect.x - expand + offset.0,
+            rect.y - expand + offset.1,
+            rect.w + expand * 2.0,
+            rect.h + expand * 2.0,
+        );
+        if expanded.w <= 0.0 || expanded.h <= 0.0 {
+            return;
+        }
+        self.shapes.push_overlay_shadow(ShadowInstance {
+            rect: [expanded.x, expanded.y, expanded.w, expanded.h],
+            radii: [radius; 4],
+            color: color.linear(),
+            params: [blur, spread, offset.0, offset.1],
+        });
+    }
+
     /// 叠加层矩形 + 描边（当前搜索命中使用强调色描边）。
     pub fn draw_overlay_rect_with_border(
         &mut self,

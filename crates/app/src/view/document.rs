@@ -644,7 +644,11 @@ impl DocumentView {
         self.draw_scrollbar(ui);
     }
 
+    /// 绘制滚动条：没有文档或内容不足一屏时整体隐藏。
     fn draw_scrollbar(&mut self, ui: &mut UiContext) {
+        if self.pages.is_empty() {
+            return;
+        }
         let content = self.content_height();
         if content <= self.viewport.h + 0.5 {
             return;

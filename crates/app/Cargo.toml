@@ -21,12 +21,20 @@ log.workspace = true
 pollster.workspace = true
 rfd.workspace = true
 wgpu.workspace = true
-# 只用到 DWM 属性、HWND / MARGINS 与控制台附加，按需打开命名空间特性（更小的编译产物）。
+# 只用到 DWM 属性、HWND / MARGINS、控制台附加、单实例（互斥量 + 命名管道）与
+# 资源管理器关联刷新，按需打开命名空间特性（更小的编译产物）。
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 winit.workspace = true
 

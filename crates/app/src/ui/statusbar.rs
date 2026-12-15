@@ -10,6 +10,8 @@ pub const HEIGHT: f32 = 28.0;
 const PAD: f32 = 12.0;
 /// 右侧信息之间的间距（DIP）。
 const GAP: f32 = 16.0;
+/// 窗口变窄时需要为左侧文件名保留的最小宽度（DIP）。
+const MIN_TITLE: f32 = 140.0;
 
 /// 状态栏需要显示的状态。
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +33,10 @@ pub struct StatusBarState<'a> {
 }
 
 /// 绘制状态栏。`rect` 为 DIP。
+///
+/// 右侧从右往左依次是：页码、缩放、命中数、短暂提示、渲染耗时。
+/// 窗口变窄时最先省掉靠左的次要信息（提示 → 命中数 → 耗时），
+/// 保证「页码 / 缩放」始终可见。
 pub fn show(ui: &mut UiContext, rect: Rect, state: &StatusBarState<'_>) {
     let theme = ui.theme;
     let px = ui.rect(rect);
@@ -41,10 +47,13 @@ pub fn show(ui: &mut UiContext, rect: Rect, state: &StatusBarState<'_>) {
     let font = theme.fonts.caption;
     let dpi = ui.px(font);
 
-    // 右侧信息从右往左排布。
     let mut right = rect.right() - PAD;
-    let mut draw_right = |ui: &mut UiContext, text: &str, color: Color| {
+    // `essential` 为真表示「无论多窄都要画」，其余为可在窄窗口下省略的次要信息。
+    let mut draw_right = |ui: &mut UiContext, text: &str, color: Color, essential: bool| {
         let width = estimate_text_width(text, font) + 2.0;
+        if !essential && right - width < rect.x + PAD + MIN_TITLE {
+            return;
+        }
         ui.renderer.draw_text(
             text,
             ui.rect(Rect::new(right - width, rect.y, width, rect.h)),
@@ -57,31 +66,35 @@ pub fn show(ui: &mut UiContext, rect: Rect, state: &StatusBarState<'_>) {
         right -= width + GAP;
     };
 
-    if let Some(ms) = state.render_ms {
-        draw_right(ui, &format!("{ms:.0} ms"), theme.text_secondary);
+    // 必需信息：页码与缩放。
+    if state.page_count > 0 {
+        draw_right(
+            ui,
+            &format!("第 {} 页 / 共 {} 页", state.page + 1, state.page_count),
+            theme.text_secondary,
+            true,
+        );
+        draw_right(
+            ui,
+            &format!("缩放 {:.0}%", state.zoom_percent),
+            theme.text_secondary,
+            true,
+        );
     }
-    // 搜索命中：排在最右侧，原有页码信息保持不动。
+    // 次要信息：命中数、短暂提示、渲染耗时（越靠左越先被省略）。
     if let Some((current, total)) = state.search {
         draw_right(
             ui,
             &format!("第 {current} 个命中 / 共 {total} 个"),
             theme.accent,
-        );
-    }
-    if state.page_count > 0 {
-        draw_right(
-            ui,
-            &format!("缩放 {:.0}%", state.zoom_percent),
-            theme.text_secondary,
-        );
-        draw_right(
-            ui,
-            &format!("第 {} 页 / 共 {} 页", state.page + 1, state.page_count),
-            theme.text_secondary,
+            false,
         );
     }
     if let Some(notice) = state.notice {
-        draw_right(ui, notice, theme.accent);
+        draw_right(ui, notice, theme.accent, false);
+    }
+    if let Some(ms) = state.render_ms {
+        draw_right(ui, &format!("{ms:.0} ms"), theme.text_secondary, false);
     }
 
     // 左侧文件名（过长省略）。

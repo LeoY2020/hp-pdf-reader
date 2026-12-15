@@ -247,7 +247,8 @@ impl IconButton {
         let color = if self.enabled {
             theme.text_primary
         } else {
-            fade(theme.text_secondary, 0.5)
+            // 禁用态：40% 不透明度，且不响应 hover（命中判定已排除）。
+            fade(theme.text_primary, 0.4)
         };
         ui.renderer.draw_icon(self.glyph, px, ui.px(16.0), color);
         response
@@ -589,16 +590,29 @@ impl TextBox {
 }
 
 /// 悬浮提示：hover 400ms 后出现。
+///
+/// 视觉遵循 WinUI 浅色规范：`#F2F9F9F9` 底 + 1px `#0F000000` 描边 + 8dip 圆角，
+/// 文字 `#E4000000` 12px，内边距 8dip；贴在触发控件正下方居中，
+/// 靠近窗口右 / 下边缘时自动收进或翻转到控件上方。
 pub struct Tooltip {
     shown: Option<(String, f32)>,
 }
+
+/// 悬浮提示几何与配色（DIP）。
+const TOOLTIP_PAD: f32 = 8.0;
+const TOOLTIP_HEIGHT: f32 = 28.0;
+const TOOLTIP_GAP: f32 = 4.0;
+const TOOLTIP_MARGIN: f32 = 4.0;
+const TOOLTIP_BG: u32 = 0xF2F9_F9F9;
+const TOOLTIP_BORDER: u32 = 0x0F00_0000;
+const TOOLTIP_TEXT: u32 = 0xE400_0000;
 
 impl Tooltip {
     pub fn new() -> Self {
         Self { shown: None }
     }
 
-    /// `anchor` 为触发控件矩形，`bounds` 为可用范围（一般为整窗）。
+    /// `anchor` 为触发控件矩形，`bounds` 为可用范围（DIP，一般为整窗）。
     pub fn show(
         &mut self,
         ui: &mut UiContext,
@@ -624,34 +638,60 @@ impl Tooltip {
 
         let theme = ui.theme;
         let font = theme.fonts.caption;
-        let width = estimate_text_width(text, font) + TEXTBOX_PAD * 2.0;
-        let height = 28.0;
-        let x = (anchor.x + (anchor.w - width) * 0.5)
-            .clamp(bounds.x + 4.0, (bounds.right() - width - 4.0).max(bounds.x));
-        let tip = Rect::new(x, anchor.bottom() + 4.0, width, height);
+        // 宽度随内容，但不超出窗口（超长文案按可用宽度裁切）。
+        let available = (bounds.w - TOOLTIP_MARGIN * 2.0).max(40.0);
+        let width = (estimate_text_width(text, font) + TOOLTIP_PAD * 2.0).min(available);
+        let height = TOOLTIP_HEIGHT;
+
+        // 水平：与控件居中对齐，贴右边缘时整体左移，仍放不下则贴边裁剪。
+        let min_x = bounds.x + TOOLTIP_MARGIN;
+        let max_x = (bounds.right() - TOOLTIP_MARGIN - width).max(min_x);
+        let x = (anchor.x + (anchor.w - width) * 0.5).clamp(min_x, max_x);
+
+        // 垂直：默认正下方；下方放不下翻转到上方；都不行则贴住窗口边缘。
+        let below = anchor.bottom() + TOOLTIP_GAP;
+        let above = anchor.y - TOOLTIP_GAP - height;
+        let min_y = bounds.y + TOOLTIP_MARGIN;
+        let max_y = (bounds.bottom() - TOOLTIP_MARGIN - height).max(min_y);
+        let y = if below <= max_y {
+            below
+        } else if above >= min_y {
+            above
+        } else {
+            max_y
+        };
+
+        let tip = Rect::new(x, y, width, height);
         let px = ui.rect(tip);
-        ui.renderer.draw_shadow(
+        // 阴影与卡片都走叠加层，保证落在内容区（页面位图）之上。
+        ui.renderer.draw_overlay_shadow(
             px,
             ui.px(theme.radii.medium),
-            ui.px(8.0),
+            ui.px(6.0),
             0.0,
             (0.0, ui.px(2.0)),
-            theme.shadow,
+            theme.shadow.with_alpha(0x20),
         );
-        let bg = if theme.dark {
-            Color::from_argb(0xFF2C_2C2C)
-        } else {
-            Color::from_argb(0xF02B_2B2B)
-        };
-        ui.renderer.draw_rect(px, ui.px(theme.radii.medium), bg);
+        ui.renderer.draw_overlay_rect_with_border(
+            px,
+            ui.px(theme.radii.medium),
+            Color::from_argb(TOOLTIP_BG),
+            ui.px(1.0),
+            Color::from_argb(TOOLTIP_BORDER),
+        );
         ui.renderer.draw_text(
             text,
-            px,
+            ui.rect(Rect::new(
+                tip.x + TOOLTIP_PAD,
+                tip.y,
+                (tip.w - TOOLTIP_PAD * 2.0).max(0.0),
+                tip.h,
+            )),
             ui.px(font),
             400,
-            Color::WHITE,
+            Color::from_argb(TOOLTIP_TEXT),
             Align::Center,
-            false,
+            true,
         );
     }
 }

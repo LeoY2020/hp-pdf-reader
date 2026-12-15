@@ -4,7 +4,7 @@
 //! 左侧是可折叠的缩略图 [`Sidebar`]，两者都按 `scale_factor` 缩放。
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,10 +17,13 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::cli::{self, Cli};
 use crate::gpu::{Align, GpuContext, Rect, Renderer, TextureHandle};
+use crate::single_instance::{self, ForwardRequest, Role};
 use crate::ui::commandbar::{self, CommandBar, CommandBarAction, CommandBarState};
 use crate::ui::statusbar::{self, StatusBarState};
 use crate::ui::theme::{Color, Theme};
-use crate::ui::widgets::{info_bar, intersect, Button, InputState, Severity, UiContext};
+use crate::ui::widgets::{
+    estimate_text_width, info_bar, intersect, Button, InputState, Severity, UiContext,
+};
 use crate::view::document::{DocumentView, PageAlign, ZoomMode, SCROLLBAR_INSET};
 use crate::view::search::Search;
 use crate::view::selection::Selection;
@@ -51,6 +54,15 @@ const HIT_CURRENT_COLOR: u32 = 0x80FF_B900;
 /// 文本选区不透明度（强调色 30%）。
 const SELECTION_ALPHA: u8 = 0x4D;
 
+/// 拖入非 PDF 文件时的提示。
+const DROP_NOTICE: &str = "仅支持 PDF 文件";
+
+/// 事件循环的用户事件：第一实例收到第二实例的转发请求。
+pub enum UserEvent {
+    /// 第二实例要求打开某个文件（或只把窗口前置）。
+    Open(ForwardRequest),
+}
+
 /// 启动事件循环。
 pub fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -61,13 +73,55 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
 
-    let event_loop = EventLoop::new().map_err(|e| anyhow!("创建事件循环失败：{e}"))?;
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .map_err(|e| anyhow!("创建事件循环失败：{e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+
+    // 单实例：已有实例在运行则转发请求后立即退出（退出码 0）。
+    let proxy = event_loop.create_proxy();
+    let request = ForwardRequest {
+        path: cli.path.clone(),
+        page: cli.page_explicit.then_some(cli.page),
+    };
+    let primary = match single_instance::claim(&request, move |request| {
+        if proxy.send_event(UserEvent::Open(request)).is_err() {
+            log::warn!("唤醒主线程失败：事件循环已退出");
+        }
+    }) {
+        Role::Primary(primary) => primary,
+        Role::Forwarded => {
+            log::info!("已有实例在运行，请求已转发，本进程退出");
+            return Ok(());
+        }
+    };
+
     let mut app = App::new(cli);
     event_loop
         .run_app(&mut app)
         .map_err(|e| anyhow!("事件循环异常退出：{e}"))?;
+    // 互斥量保持到事件循环结束，之后释放。
+    drop(primary);
     Ok(())
+}
+
+/// 文件后缀是否为 PDF（大小写不敏感）。
+fn is_pdf(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+}
+
+/// 通知资源管理器「文件关联已变化」（失败忽略）。
+///
+/// 安装包写注册表后资源管理器可能仍缓存旧的默认程序 / 图标；启动时刷一次即可。
+fn notify_association_changed() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+        SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        log::debug!("已发送 SHCNE_ASSOCCHANGED");
+    }
 }
 
 /// 打开的文档及其渲染状态。
@@ -99,8 +153,9 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(width_dip: f32, height_dip: f32) -> Self {
-        let titlebar = Rect::new(0.0, 0.0, width_dip, win::TITLEBAR_HEIGHT);
+    /// `titlebar_h` 为 0 时表示全屏（标题栏隐藏，命令栏上移）。
+    fn new(width_dip: f32, height_dip: f32, titlebar_h: f32) -> Self {
+        let titlebar = Rect::new(0.0, 0.0, width_dip, titlebar_h);
         let commandbar = Rect::new(0.0, titlebar.bottom(), width_dip, commandbar::HEIGHT);
         // 状态栏固定在窗口底部，内容区不得覆盖它。
         let status_h = statusbar::HEIGHT;
@@ -152,6 +207,10 @@ struct App {
     clipboard: Option<arboard::Clipboard>,
     /// 状态栏短暂提示（文本、开始时刻）。
     notice: Option<(String, Instant)>,
+    /// 当前被拖入窗口的文件（用于绘制拖放覆盖层）。
+    drag_hover: Option<PathBuf>,
+    /// 窗口状态是否已保存（避免退出流程里重复写盘）。
+    state_saved: bool,
     /// 中键拖动时上一次光标 y（DIP）。
     drag_y: Option<f32>,
     start: Instant,
@@ -188,6 +247,8 @@ impl App {
             search: Search::new(),
             clipboard: None,
             notice: None,
+            drag_hover: None,
+            state_saved: false,
             drag_y: None,
             start: now,
             last_frame: now,
@@ -219,9 +280,13 @@ impl App {
         self.gpu = Some(gpu);
         self.renderer = Some(renderer);
 
+        // 安装包写入文件关联后让资源管理器立即刷新图标 / 默认程序。
+        // 只在启动时调用一次，成本极低；没有注册表变化时也无副作用。
+        notify_association_changed();
+
         // 命令行给出的文件：失败只显示提示条，不阻止启动。
         if let Some(path) = self.cli.path.clone() {
-            if let Err(err) = self.open_document(path) {
+            if let Err(err) = self.open_document(path, self.cli.page) {
                 let message = format!("{err:#}");
                 log::error!("打开文档失败：{message}");
                 self.error = Some(message);
@@ -230,15 +295,15 @@ impl App {
         Ok(())
     }
 
-    /// 读取并打开文档。
-    fn open_document(&mut self, path: PathBuf) -> Result<()> {
+    /// 读取并打开文档，`page` 为 1 起的初始页。
+    fn open_document(&mut self, path: PathBuf, page: usize) -> Result<()> {
         let bytes =
             std::fs::read(&path).with_context(|| format!("无法读取文件：{}", path.display()))?;
         let (engine, info) = Engine::open(Arc::new(bytes), WORKER_THREADS)?;
         if info.pages.is_empty() {
             return Err(anyhow!("文档没有任何页面：{}", path.display()));
         }
-        let page = self.cli.page.saturating_sub(1).min(info.pages.len() - 1);
+        let page = page.saturating_sub(1).min(info.pages.len() - 1);
         log::info!(
             "已打开 {}（{} 页，定位第 {} 页）",
             path.display(),
@@ -286,11 +351,80 @@ impl App {
             .set_title("打开 PDF")
             .pick_file();
         let Some(path) = picked else { return };
-        if let Err(err) = self.open_document(path) {
+        if let Err(err) = self.open_document(path, 1) {
             let message = format!("{err:#}");
             log::error!("打开文档失败：{message}");
             self.error = Some(message);
         }
+    }
+
+    /// 拖放 / 对话框打开：只接受 PDF，其它类型给一条短暂提示。
+    fn open_dropped(&mut self, path: PathBuf) {
+        if !is_pdf(&path) {
+            log::info!("忽略非 PDF 拖放：{}", path.display());
+            self.notice = Some((DROP_NOTICE.to_owned(), Instant::now()));
+            self.request_redraw();
+            return;
+        }
+        if let Err(err) = self.open_document(path, 1) {
+            let message = format!("{err:#}");
+            log::error!("打开拖放文件失败：{message}");
+            self.error = Some(message);
+        }
+    }
+
+    /// 第二实例的转发请求：前置窗口并按请求打开文档。
+    fn on_forward_request(&mut self, request: ForwardRequest) {
+        if let Some(shell) = &self.shell {
+            win::restore_and_foreground(&shell.window);
+        }
+        if let Some(path) = request.path {
+            let page = request.page.unwrap_or(1);
+            if let Err(err) = self.open_document(path, page) {
+                let message = format!("{err:#}");
+                log::error!("转发打开失败：{message}");
+                self.error = Some(message);
+            }
+        } else if let Some(page) = request.page {
+            // 只带页码：沿用当前文档跳页。
+            self.view
+                .jump_to_page(page.saturating_sub(1), PageAlign::Top);
+        }
+        self.request_redraw();
+    }
+
+    /// 保存窗口尺寸 / 最大化状态（退出时调用；只写一次）。
+    fn save_window_state(&mut self) {
+        if self.state_saved {
+            return;
+        }
+        // 窗口可能已经销毁（尺寸为 0）：此时不覆盖上次的良好状态。
+        let Some(shell) = &self.shell else {
+            return;
+        };
+        let size = shell.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let state = win::state_of(&shell.window);
+        self.state_saved = true;
+        match win::save_state(&state) {
+            Ok(()) => log::info!(
+                "已保存窗口状态：{:.0}×{:.0}，最大化 {}",
+                state.width,
+                state.height,
+                state.maximized
+            ),
+            Err(err) => log::warn!("保存窗口状态失败：{err:#}"),
+        }
+    }
+
+    /// 切换全屏（F11）：隐藏标题栏，命令栏保留。
+    fn toggle_fullscreen(&mut self) {
+        if let Some(shell) = self.shell.as_mut() {
+            shell.toggle_fullscreen();
+        }
+        self.request_redraw();
     }
 
     fn request_redraw(&self) {
@@ -630,7 +764,18 @@ impl App {
         let scale = shell.scale;
         let window = shell.window.clone();
         let size = window.inner_size();
-        let layout = Layout::new(size.width as f32 / scale, size.height as f32 / scale);
+        let layout = Layout::new(
+            size.width as f32 / scale,
+            size.height as f32 / scale,
+            shell.titlebar_height(),
+        );
+        // 整窗矩形（DIP）：悬浮提示的可用范围。
+        let window_rect = Rect::new(
+            0.0,
+            0.0,
+            size.width as f32 / scale,
+            size.height as f32 / scale,
+        );
 
         // 1) 布局：侧栏宽度 → 内容区（右侧给滚动条留 16dip）。
         self.sidebar.set_area(layout.content, scale);
@@ -672,8 +817,13 @@ impl App {
             .map(|(text, _)| text.clone());
 
         // 5) 绘制。
-        let (titlebar_layout, titlebar_hover, maximized) = match &self.shell {
-            Some(shell) => (shell.layout(), shell.titlebar.hover, shell.maximized),
+        let (titlebar_layout, titlebar_hover, maximized, fullscreen) = match &self.shell {
+            Some(shell) => (
+                shell.layout(),
+                shell.titlebar.hover,
+                shell.maximized,
+                shell.fullscreen,
+            ),
             None => return,
         };
         let title = self
@@ -715,15 +865,17 @@ impl App {
 
             ui.renderer.begin_frame(gpu, scale, theme.background);
 
-            // 标题栏（背景透出 Mica / 窗口底色）。
-            draw_titlebar(
-                &mut ui,
-                &layout,
-                &titlebar_layout,
-                titlebar_hover,
-                maximized,
-                &title,
-            );
+            // 标题栏（背景透出 Mica / 窗口底色）；全屏时隐藏。
+            if !fullscreen {
+                draw_titlebar(
+                    &mut ui,
+                    &layout,
+                    &titlebar_layout,
+                    titlebar_hover,
+                    maximized,
+                    &title,
+                );
+            }
 
             // 命令栏。
             let bar_state = CommandBarState {
@@ -733,6 +885,7 @@ impl App {
                 sidebar_open,
                 has_doc,
                 search_hits,
+                window: window_rect,
             };
             let events = self.commandbar.show(&mut ui, layout.commandbar, &bar_state);
 
@@ -751,9 +904,16 @@ impl App {
                     &self.texts,
                 );
                 false
+            } else if self.drag_hover.is_some() {
+                // 拖放中不画空状态文字：文字图层在覆盖层之上，会穿帮。
+                false
             } else {
                 draw_empty(&mut ui, layout.content, &self.error, &mut self.open_button)
             };
+            // 拖放覆盖层：拖入文件时盖在内容区之上。
+            if let Some(path) = &self.drag_hover {
+                draw_drop_overlay(&mut ui, layout.content, path);
+            }
             if has_doc {
                 if let Some(message) = &self.error {
                     let width = (layout.content.w - CONTENT_MARGIN * 2.0).clamp(200.0, 640.0);
@@ -912,6 +1072,8 @@ impl App {
                     self.pick_file();
                     return false;
                 }
+                // Ctrl+W：关闭窗口（等同于标题栏关闭按钮）。
+                Key::Character(text) if text.eq_ignore_ascii_case("w") => return true,
                 // 搜索框聚焦时不抢占全选 / 复制（留给文本输入）。
                 Key::Character(text) if text.eq_ignore_ascii_case("a") && !focused => {
                     self.select_all_page();
@@ -971,6 +1133,8 @@ impl App {
         // 滚动 / 翻页全部走视图的同一条动画路径。
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => return true,
+            // F11：切换全屏（隐藏标题栏，命令栏保留）。
+            Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
             Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => {
                 self.view.page_step(1);
             }
@@ -1058,6 +1222,7 @@ impl App {
                 }
             }
             Some(TitlebarCommand::Close) => {
+                self.save_window_state();
                 event_loop.exit();
                 return;
             }
@@ -1110,7 +1275,7 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.shell.is_some() {
             return;
@@ -1130,8 +1295,27 @@ impl ApplicationHandler for App {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                // 退出前保存窗口尺寸 / 最大化状态。
+                self.save_window_state();
+                event_loop.exit();
+            }
             WindowEvent::RedrawRequested => self.redraw(),
+            // 拖放：进入时显示覆盖层，离开 / 放下后消失。
+            WindowEvent::HoveredFile(path) => {
+                self.drag_hover = Some(path);
+                self.request_redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                if self.drag_hover.take().is_some() {
+                    self.request_redraw();
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.drag_hover = None;
+                self.open_dropped(path);
+                self.request_redraw();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(shell) = self.shell.as_mut() {
                     shell.resize(size);
@@ -1207,6 +1391,18 @@ impl ApplicationHandler for App {
             WindowEvent::Occluded(false) => self.request_redraw(),
             _ => {}
         }
+    }
+
+    /// 第一实例收到第二实例的转发请求（由管道监听线程唤醒）。
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Open(request) => self.on_forward_request(request),
+        }
+    }
+
+    /// 事件循环退出（Esc / Ctrl+W / Alt+F4 等所有路径都会经过这里）。
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.save_window_state();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -1430,5 +1626,130 @@ fn draw_empty(
         120.0,
         32.0,
     );
-    open_button.show(ui, button).clicked
+    let clicked = open_button.show(ui, button).clicked;
+    draw_shortcut_hints(ui, rect, button.bottom() + 28.0);
+    clicked
+}
+
+/// 空状态页的快捷键提示：两列、12px 次要文字。
+fn draw_shortcut_hints(ui: &mut UiContext, rect: Rect, top: f32) {
+    /// (按键，说明)
+    const HINTS: [(&str, &str); 4] = [
+        ("Ctrl+O", "打开文件"),
+        ("Ctrl+F", "搜索"),
+        ("Ctrl+0", "适应宽度"),
+        ("PageUp / PageDown", "翻页"),
+    ];
+    const ROW_H: f32 = 24.0;
+    const COL_GAP: f32 = 40.0;
+
+    let theme = ui.theme;
+    let font = theme.fonts.caption;
+    // 每列宽度取该列两个条目的最大宽度，两列整体水平居中。
+    let cells: Vec<String> = HINTS
+        .iter()
+        .map(|(key, desc)| format!("{key}    {desc}"))
+        .collect();
+    let col_w: Vec<f32> = (0..2)
+        .map(|col| {
+            (0..2)
+                .map(|row| estimate_text_width(&cells[col * 2 + row], font))
+                .fold(0.0_f32, f32::max)
+        })
+        .collect();
+    let total = col_w[0] + COL_GAP + col_w[1];
+    if total > rect.w - CONTENT_MARGIN * 2.0 {
+        return;
+    }
+    let left = rect.x + (rect.w - total) * 0.5;
+    for (index, text) in cells.iter().enumerate() {
+        let (col, row) = (index / 2, index % 2);
+        let x = if col == 0 {
+            left
+        } else {
+            left + col_w[0] + COL_GAP
+        };
+        ui.renderer.draw_text(
+            text,
+            ui.rect(Rect::new(x, top + row as f32 * ROW_H, col_w[col], ROW_H)),
+            ui.px(font),
+            400,
+            theme.text_secondary,
+            Align::Left,
+            true,
+        );
+    }
+}
+
+/// 拖放覆盖层：内容区中央的半透明强调色描边卡片 + 提示文字。
+fn draw_drop_overlay(ui: &mut UiContext, rect: Rect, path: &Path) {
+    let theme = ui.theme;
+    let inset = 16.0;
+    let area = Rect::new(
+        rect.x + inset,
+        rect.y + inset,
+        (rect.w - inset * 2.0).max(0.0),
+        (rect.h - inset * 2.0).max(0.0),
+    );
+    if area.w <= 8.0 || area.h <= 8.0 {
+        return;
+    }
+    let px = ui.rect(area);
+    let radius = ui.px(theme.radii.medium);
+    // 近白半透明卡片盖住下层内容（页面 / 空状态），描边用半透明强调色。
+    ui.renderer.draw_overlay_rect_with_border(
+        px,
+        radius,
+        Color::from_argb(0xE6FF_FFFF),
+        ui.px(1.5),
+        theme.accent.with_alpha(0xA0),
+    );
+
+    let center_y = area.y + area.h * 0.5;
+    let icon_size = 40.0;
+    ui.renderer.draw_icon(
+        '\u{E896}',
+        ui.rect(Rect::new(
+            area.x + (area.w - icon_size) * 0.5,
+            center_y - icon_size - 12.0,
+            icon_size,
+            icon_size,
+        )),
+        ui.px(icon_size),
+        theme.accent,
+    );
+    ui.renderer.draw_text(
+        "松开以打开 PDF",
+        ui.rect(Rect::new(
+            area.x + 24.0,
+            center_y + 4.0,
+            (area.w - 48.0).max(80.0),
+            28.0,
+        )),
+        ui.px(theme.fonts.subtitle),
+        400,
+        theme.text_primary,
+        Align::Center,
+        true,
+    );
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !name.is_empty() {
+        ui.renderer.draw_text(
+            name,
+            ui.rect(Rect::new(
+                area.x + 24.0,
+                center_y + 34.0,
+                (area.w - 48.0).max(80.0),
+                20.0,
+            )),
+            ui.px(theme.fonts.caption),
+            400,
+            theme.text_secondary,
+            Align::Center,
+            true,
+        );
+    }
 }

@@ -3,13 +3,14 @@
 //! 注意：这里的 `ApplicationHandler` 事件循环在 `app.rs` 中（它需要持有渲染器与场景状态），
 //! 本模块只负责窗口相关的纯基础设施与交互判定。
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton};
 use winit::event_loop::ActiveEventLoop;
-use winit::window::Window;
+use winit::window::{Fullscreen, Window};
 
 use crate::ui::theme::Color;
 
@@ -25,6 +26,167 @@ pub const DEFAULT_WIDTH: f64 = 1280.0;
 pub const DEFAULT_HEIGHT: f64 = 860.0;
 /// 窗口标题。
 pub const TITLE: &str = "HP PDF Reader";
+/// 窗口状态文件名（`%APPDATA%\HpPdfReader\window.json`）。
+const STATE_FILE: &str = "window.json";
+const STATE_DIR: &str = "HpPdfReader";
+
+/// 上次退出时的窗口几何（DIP）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowState {
+    pub width: f64,
+    pub height: f64,
+    pub maximized: bool,
+}
+
+impl WindowState {
+    /// 默认状态（首次启动 / 保存值不可用时使用）。
+    pub fn default_state() -> Self {
+        Self {
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            maximized: false,
+        }
+    }
+
+    /// 保存值是否可用：必须是有限正数且不小于最小尺寸。
+    fn is_valid(&self) -> bool {
+        self.width.is_finite()
+            && self.height.is_finite()
+            && self.width >= MIN_WIDTH
+            && self.height >= MIN_HEIGHT
+    }
+
+    /// 恢复到主显示器：尺寸超出屏幕时回退默认值，否则只做下限收紧。
+    ///
+    /// `screen` 为逻辑尺寸（DIP）。
+    pub fn fit_to_screen(self, screen: (f64, f64)) -> Self {
+        if !self.is_valid() {
+            return Self {
+                maximized: self.maximized,
+                ..Self::default_state()
+            };
+        }
+        let max_w = (screen.0 - 40.0).max(MIN_WIDTH);
+        let max_h = (screen.1 - 40.0).max(MIN_HEIGHT);
+        if self.width > max_w || self.height > max_h {
+            // 换了更小的屏幕：不硬撑，回退默认尺寸。
+            return Self {
+                maximized: self.maximized,
+                ..Self::default_state()
+            };
+        }
+        self
+    }
+}
+
+/// 序列化为一行 JSON。
+pub fn format_state(state: &WindowState) -> String {
+    format!(
+        "{{\"width\":{:.0},\"height\":{:.0},\"maximized\":{}}}",
+        state.width, state.height, state.maximized
+    )
+}
+
+/// 解析 `format_state` 的输出（对多余空白、字段顺序不敏感）。
+pub fn parse_state(text: &str) -> Option<WindowState> {
+    let width = number_field(text, "width")?;
+    let height = number_field(text, "height")?;
+    let maximized = text
+        .find("\"maximized\"")
+        .map(|start| text[start..].contains("true"))
+        .unwrap_or(false);
+    let state = WindowState {
+        width,
+        height,
+        maximized,
+    };
+    state.is_valid().then_some(state)
+}
+
+/// 取 `"key": number` 的数值。
+fn number_field(text: &str, key: &str) -> Option<f64> {
+    let key_at = text.find(&format!("\"{key}\""))? + key.len() + 2;
+    let rest = &text[key_at..];
+    let colon = rest.find(':')? + 1;
+    let rest = rest[colon..].trim_start();
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// 状态文件路径（`%APPDATA%` 不可用时返回 `None`）。
+pub fn state_path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(PathBuf::from(appdata).join(STATE_DIR).join(STATE_FILE))
+}
+
+/// 读取上次保存的窗口状态；文件缺失或损坏时返回 `None`。
+pub fn load_state() -> Option<WindowState> {
+    let path = state_path()?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    let state = parse_state(&text);
+    if state.is_none() {
+        log::warn!("窗口状态文件无效，改用默认尺寸：{}", path.display());
+    }
+    state
+}
+
+/// 保存窗口状态；失败只记录警告（例如只读的用户配置目录）。
+pub fn save_state(state: &WindowState) -> Result<()> {
+    let path = state_path().context("无法确定窗口状态文件位置（%APPDATA% 不可用）")?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("创建目录失败：{}", dir.display()))?;
+    }
+    std::fs::write(&path, format_state(state))
+        .with_context(|| format!("写入窗口状态失败：{}", path.display()))?;
+    Ok(())
+}
+
+/// 从窗口取当前状态（逻辑尺寸 + 最大化）。
+pub fn state_of(window: &Window) -> WindowState {
+    let size = window.inner_size();
+    let scale = window.scale_factor().max(0.5);
+    WindowState {
+        width: (size.width as f64 / scale).max(MIN_WIDTH),
+        height: (size.height as f64 / scale).max(MIN_HEIGHT),
+        maximized: window.is_maximized(),
+    }
+}
+
+/// 恢复并前置窗口（第二实例转发请求后调用）。
+///
+/// 前台锁（`SetForegroundWindow` 的规则）可能拒绝本进程夺焦，此时只保证窗口恢复显示，
+/// 由系统任务栏闪烁提示用户——不做 `AttachThreadInput` 之类的强制抢焦点。
+#[cfg(windows)]
+pub fn restore_and_foreground(window: &Window) {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = HWND(win32.hwnd.get() as *mut c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        if SetForegroundWindow(hwnd).as_bool() {
+            log::info!("已前置第一实例窗口");
+        } else {
+            log::warn!("前置窗口被系统前台锁拒绝，已恢复显示");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn restore_and_foreground(window: &Window) {
+    window.focus_window();
+}
 
 /// 标题栏命中区域。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -148,32 +310,52 @@ pub struct WindowShell {
     pub size: PhysicalSize<u32>,
     pub scale: f32,
     pub maximized: bool,
+    /// 全屏（F11）：隐藏标题栏，命令栏保留。
+    pub fullscreen: bool,
     last_cursor: (f32, f32),
     last_press: Option<(Instant, (f32, f32), bool)>,
 }
 
 impl WindowShell {
     pub fn create(event_loop: &ActiveEventLoop) -> Result<Self> {
+        // 恢复上次的窗口尺寸（超出屏幕则回退默认值），然后居中到主显示器。
+        let monitor = event_loop.primary_monitor();
+        let screen = monitor
+            .as_ref()
+            .map(|monitor| {
+                let scale = monitor.scale_factor();
+                let size = monitor.size();
+                (size.width as f64 / scale, size.height as f64 / scale)
+            })
+            .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT));
+        let saved = load_state().unwrap_or_else(WindowState::default_state);
+        let state = saved.fit_to_screen(screen);
+        log::info!(
+            "窗口尺寸：{:.0}×{:.0}（保存值 {:.0}×{:.0}，最大化 {}）",
+            state.width,
+            state.height,
+            saved.width,
+            saved.height,
+            state.maximized
+        );
+
         let mut attributes = Window::default_attributes()
             .with_title(TITLE)
             .with_decorations(false)
             .with_transparent(false)
-            .with_inner_size(LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT))
+            .with_inner_size(LogicalSize::new(state.width, state.height))
             .with_min_inner_size(LogicalSize::new(MIN_WIDTH, MIN_HEIGHT));
-
-        // 居中到主显示器。
-        if let Some(monitor) = event_loop.primary_monitor() {
-            let scale = monitor.scale_factor();
-            let size = monitor.size();
-            let x = (size.width as f64 / scale - DEFAULT_WIDTH) * 0.5;
-            let y = (size.height as f64 / scale - DEFAULT_HEIGHT) * 0.5;
-            attributes = attributes.with_position(LogicalPosition::new(x.max(0.0), y.max(0.0)));
-        }
+        let x = (screen.0 - state.width) * 0.5;
+        let y = (screen.1 - state.height) * 0.5;
+        attributes = attributes.with_position(LogicalPosition::new(x.max(0.0), y.max(0.0)));
 
         let window = event_loop
             .create_window(attributes)
             .context("创建 winit 窗口失败")?;
         window.set_ime_allowed(true);
+        if state.maximized {
+            window.set_maximized(true);
+        }
 
         let dwm = apply_dwm(&window);
         log::info!(
@@ -196,18 +378,44 @@ impl WindowShell {
             size,
             scale,
             maximized,
+            fullscreen: false,
             last_cursor: (-1.0, -1.0),
             last_press: None,
         })
     }
 
+    /// 标题栏高度（DIP）：全屏时为 0，相当于隐藏标题栏。
+    pub fn titlebar_height(&self) -> f32 {
+        if self.fullscreen {
+            0.0
+        } else {
+            TITLEBAR_HEIGHT
+        }
+    }
+
+    /// 切换全屏（F11）。
+    pub fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        let mode = self.fullscreen.then_some(Fullscreen::Borderless(None));
+        self.window.set_fullscreen(mode);
+        // 进入 / 退出全屏后客户区尺寸变化，同步一次窗口状态。
+        self.size = self.window.inner_size();
+        self.maximized = self.window.is_maximized();
+        log::info!("全屏：{}", self.fullscreen);
+    }
+
     pub fn layout(&self) -> TitlebarLayout {
-        TitlebarLayout::new(self.size.width as f32, TITLEBAR_HEIGHT, self.scale)
+        TitlebarLayout::new(self.size.width as f32, self.titlebar_height(), self.scale)
     }
 
     /// 光标位置的命中区域。
     pub fn hit(&self, pos: (f32, f32)) -> TitlebarHit {
-        titlebar_hit(pos, self.size.width as f32, TITLEBAR_HEIGHT, self.scale)
+        titlebar_hit(
+            pos,
+            self.size.width as f32,
+            self.titlebar_height(),
+            self.scale,
+        )
     }
 
     /// 光标移动：更新 hover 状态，返回是否需要重绘。
@@ -410,5 +618,64 @@ mod tests {
             titlebar_hit((600.0, 10.0), width, TITLEBAR_HEIGHT, scale),
             TitlebarHit::Drag
         );
+    }
+
+    #[test]
+    fn window_state_round_trip() {
+        let state = WindowState {
+            width: 1440.0,
+            height: 900.0,
+            maximized: true,
+        };
+        assert_eq!(
+            format_state(&state),
+            "{\"width\":1440,\"height\":900,\"maximized\":true}"
+        );
+        assert_eq!(parse_state(&format_state(&state)), Some(state));
+        // 字段顺序无关，空白可忽略
+        let shuffled = "{ \"maximized\" : false , \"height\": 800 , \"width\" : 1024 }";
+        assert_eq!(
+            parse_state(shuffled),
+            Some(WindowState {
+                width: 1024.0,
+                height: 800.0,
+                maximized: false,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_window_state_is_rejected() {
+        assert_eq!(parse_state(""), None);
+        assert_eq!(parse_state("{\"height\":800}"), None);
+        // 小于最小尺寸 / 非数字
+        assert_eq!(
+            parse_state("{\"width\":10,\"height\":800,\"maximized\":false}"),
+            None
+        );
+        assert_eq!(
+            parse_state("{\"width\":abc,\"height\":800,\"maximized\":false}"),
+            None
+        );
+    }
+
+    #[test]
+    fn restore_falls_back_when_larger_than_screen() {
+        let state = WindowState {
+            width: 3000.0,
+            height: 2000.0,
+            maximized: false,
+        };
+        // 屏幕放不下：回退默认尺寸
+        let fitted = state.fit_to_screen((1920.0, 1080.0));
+        assert_eq!(fitted.width, DEFAULT_WIDTH);
+        assert_eq!(fitted.height, DEFAULT_HEIGHT);
+        // 放得下：原样返回
+        let small = WindowState {
+            width: 1000.0,
+            height: 700.0,
+            maximized: true,
+        };
+        assert_eq!(small.fit_to_screen((1920.0, 1080.0)), small);
     }
 }

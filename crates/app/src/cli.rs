@@ -29,6 +29,8 @@ pub struct Cli {
     pub path: Option<PathBuf>,
     /// 初始页码，从 1 开始。
     pub page: usize,
+    /// 命令行是否显式给了页码（单实例转发时用它区分「未指定」）。
+    pub page_explicit: bool,
     /// 是否打印帧耗时统计。
     pub stats: bool,
     /// 是否只打印帮助。
@@ -51,6 +53,7 @@ pub fn parse_args(args: &[String]) -> Cli {
             "--page" => match args.get(index + 1).and_then(|v| parse_page(v)) {
                 Some(page) => {
                     cli.page = page;
+                    cli.page_explicit = true;
                     index += 1;
                 }
                 None => log::warn!("--page 缺少有效的页码，已忽略"),
@@ -58,7 +61,10 @@ pub fn parse_args(args: &[String]) -> Cli {
             other if other.starts_with("--page=") => {
                 let value = &other["--page=".len()..];
                 match parse_page(value) {
-                    Some(page) => cli.page = page,
+                    Some(page) => {
+                        cli.page = page;
+                        cli.page_explicit = true;
+                    }
                     None => log::warn!("--page 的取值无效（{value}），已忽略"),
                 }
             }
@@ -124,6 +130,7 @@ mod tests {
         let cli = parse_args(&[]);
         assert_eq!(cli.path, None);
         assert_eq!(cli.page, 1);
+        assert!(!cli.page_explicit);
         assert!(!cli.stats);
         assert!(!cli.help);
     }
@@ -133,6 +140,9 @@ mod tests {
         let cli = parse_args(&args(&["D:\\docs\\demo.pdf", "--page", "3"]));
         assert_eq!(cli.path, Some(PathBuf::from("D:\\docs\\demo.pdf")));
         assert_eq!(cli.page, 3);
+        assert!(cli.page_explicit);
+        // 没写 --page 时不算显式指定（单实例转发据此区分「未指定」）
+        assert!(!parse_args(&args(&["demo.pdf"])).page_explicit);
     }
 
     #[test]

@@ -218,10 +218,13 @@ pub struct ShapeRenderer {
     rect_instances: InstanceBuffer,
     shadow_instances: InstanceBuffer,
     overlay_instances: InstanceBuffer,
+    overlay_shadow_instances: InstanceBuffer,
     rects: Vec<RectInstance>,
     shadows: Vec<ShadowInstance>,
-    /// 叠加层矩形：在页面位图之上、文字之下（选区 / 搜索高亮）。
+    /// 叠加层矩形：在页面位图之上、文字之下（选区 / 搜索高亮 / 悬浮提示）。
     overlay: Vec<RectInstance>,
+    /// 叠加层阴影：与 `overlay` 同批次，先画阴影再画矩形（悬浮提示用）。
+    overlay_shadows: Vec<ShadowInstance>,
 }
 
 impl ShapeRenderer {
@@ -277,9 +280,11 @@ impl ShapeRenderer {
             rect_instances: InstanceBuffer::new(),
             shadow_instances: InstanceBuffer::new(),
             overlay_instances: InstanceBuffer::new(),
+            overlay_shadow_instances: InstanceBuffer::new(),
             rects: Vec::new(),
             shadows: Vec::new(),
             overlay: Vec::new(),
+            overlay_shadows: Vec::new(),
         }
     }
 
@@ -339,11 +344,17 @@ impl ShapeRenderer {
         self.rects.clear();
         self.shadows.clear();
         self.overlay.clear();
+        self.overlay_shadows.clear();
     }
 
     /// 压入一个（已按需要扩展的）阴影实例。
     pub fn push_shadow(&mut self, instance: ShadowInstance) {
         self.shadows.push(instance);
+    }
+
+    /// 压入一个叠加层阴影实例（绘制在页面位图之上）。
+    pub fn push_overlay_shadow(&mut self, instance: ShadowInstance) {
+        self.overlay_shadows.push(instance);
     }
 
     /// 压入一个矩形实例。
@@ -379,6 +390,13 @@ impl ShapeRenderer {
             std::mem::size_of::<RectInstance>(),
             "shapes overlay instances",
         );
+        self.overlay_shadow_instances.upload(
+            device,
+            queue,
+            bytemuck::cast_slice(&self.overlay_shadows),
+            std::mem::size_of::<ShadowInstance>(),
+            "shapes overlay shadow instances",
+        );
     }
 
     /// 在给定 render pass 内绘制（阴影在下，矩形在上）。
@@ -406,13 +424,25 @@ impl ShapeRenderer {
 
     /// 绘制叠加层矩形；调用方需要在图片之后、文字之前调用。
     pub fn render_overlay(&self, pass: &mut wgpu::RenderPass<'_>, screen: &ScreenUniform) {
+        pass.set_bind_group(0, screen.bind_group(), &[]);
+
+        // 先画叠加层阴影，再画叠加层矩形（悬浮提示的轻微投影）。
+        if let (Some(buffer), true) = (
+            self.overlay_shadow_instances.buffer(),
+            self.overlay_shadow_instances.len() > 0,
+        ) {
+            pass.set_pipeline(&self.shadow_pipeline);
+            pass.set_vertex_buffer(0, self.quad.slice(..));
+            pass.set_vertex_buffer(1, buffer.slice(..));
+            pass.draw(0..6, 0..self.overlay_shadow_instances.len() as u32);
+        }
+
         let (Some(buffer), true) = (
             self.overlay_instances.buffer(),
             self.overlay_instances.len() > 0,
         ) else {
             return;
         };
-        pass.set_bind_group(0, screen.bind_group(), &[]);
         pass.set_pipeline(&self.rect_pipeline);
         pass.set_vertex_buffer(0, self.quad.slice(..));
         pass.set_vertex_buffer(1, buffer.slice(..));
