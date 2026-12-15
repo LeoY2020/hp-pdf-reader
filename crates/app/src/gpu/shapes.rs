@@ -122,7 +122,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let aa = max(fwidth(d), 0.0001);
     // 1 像素宽的 smoothstep 抗锯齿
     let outer = 1.0 - smoothstep(-aa, aa, d);
-    var inner = 0.0;
+    // 无描边时内区等于整个形状；有描边时再按内缩矩形计算。
+    var inner = 1.0;
     if (in.border.x > 0.0) {
         let bw = in.border.x;
         let d2 = sd_round_box(
