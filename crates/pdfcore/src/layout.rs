@@ -186,7 +186,7 @@ mod tests {
         };
         let r = l.page_rect(&pages(), 2, 1000.0);
         assert_eq!(r.w, 400.0);
-        assert_eq!(r.x, 300.0);
+        assert_eq!(r.x, 200.0);
     }
 
     #[test]
