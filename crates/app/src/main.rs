@@ -1,7 +1,16 @@
 //! HP PDF Reader —— Rust + PDFium + wgpu 自绘 Fluent 界面的高性能 PDF 阅读器。
 
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// 发布版使用 GUI 子系统（无控制台窗口）；debug 构建保留控制台便于查看日志与 --stats。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-fn main() {
-    println!("hp-pdf-reader skeleton");
+mod app;
+mod gpu;
+mod ui;
+mod win;
+
+fn main() -> anyhow::Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+        .format_timestamp_millis()
+        .init();
+    app::run()
 }

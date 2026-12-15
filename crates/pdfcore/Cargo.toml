@@ -5,11 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
 lru.workspace = true
 once_cell.workspace = true
 thiserror.workspace = true
-parking_lot.workspace = true
 pdfium-render.workspace = true

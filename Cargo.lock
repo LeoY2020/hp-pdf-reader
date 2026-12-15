@@ -1714,12 +1714,10 @@ dependencies = [
 name = "pdfcore"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "crossbeam-channel",
  "log",
  "lru 0.19.2",
  "once_cell",
- "parking_lot",
  "pdfium-render",
  "thiserror 2.0.21",
 ]
