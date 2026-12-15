@@ -21,7 +21,7 @@ pub const DIP_PER_PT: f32 = 96.0 / 72.0;
 const MIN_ZOOM: f32 = DIP_PER_PT * 0.10;
 /// 缩放上限 800%。
 const MAX_ZOOM: f32 = DIP_PER_PT * 8.0;
-/// 单页纹理像素上限（约 96 MiB BGRA）。
+/// 单页纹理像素上限（约 96 MiB RGBA）。
 const MAX_TARGET_PIXELS: f32 = 24.0 * 1024.0 * 1024.0;
 /// 默认预取范围（屏）：当前屏上下各 1.5 屏（设置里关闭「预渲染」时收窄到 1 屏）。
 const PREFETCH_SCREENS: f32 = 1.5;

@@ -109,8 +109,8 @@ fn wait_for_page(engine: &Engine, page: usize) -> (u32, u32, Vec<u8>) {
                     page: rendered_page,
                     width,
                     height,
-                    bgra,
-                } if rendered_page == page => return (width, height, bgra),
+                    rgba,
+                } if rendered_page == page => return (width, height, rgba),
                 Event::Failed {
                     page: failed_page,
                     message,
@@ -164,12 +164,12 @@ fn engine_opens_and_renders_minimal_pdf() {
     let epoch = engine.bump_epoch();
     engine.request_page(0, 612, 792, epoch);
 
-    let (width, height, bgra) = wait_for_page(&engine, 0);
+    let (width, height, rgba) = wait_for_page(&engine, 0);
     assert_eq!((width, height), (612, 792));
-    assert_eq!(bgra.len(), 612 * 792 * 4);
+    assert_eq!(rgba.len(), 612 * 792 * 4);
 
     // 黑色方块面积约 200x200 像素，远大于阈值，确保不是全白或全透明。
-    let non_white = count_non_white_pixels(&bgra);
+    let non_white = count_non_white_pixels(&rgba);
 
     assert!(
         non_white > 10_000,
@@ -177,39 +177,39 @@ fn engine_opens_and_renders_minimal_pdf() {
     );
 
     // 方块在 PDF 坐标 (100..300, 100..300)，换算成左上原点后落在 y≈492..692。
-    let inside = pixel_at(&bgra, width, 150, 600);
+    let inside = pixel_at(&rgba, width, 150, 600);
     assert!(
         inside[0] < 40 && inside[1] < 40 && inside[2] < 40,
         "方块内像素不是黑色: {inside:?}"
     );
     assert_eq!(inside[3], 255, "位图应完全不透明");
 
-    let outside = pixel_at(&bgra, width, 20, 20);
+    let outside = pixel_at(&rgba, width, 20, 20);
     assert!(
         outside[0] > 240 && outside[1] > 240 && outside[2] > 240,
         "页面空白处应为白色: {outside:?}"
     );
 }
 
-/// 取 (x, y) 处的 BGRA 像素（左上原点）。
-fn pixel_at(bgra: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+/// 取 (x, y) 处的 RGBA 像素（左上原点）。
+fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
     let offset = ((y * width + x) * 4) as usize;
 
     [
-        bgra[offset],
-        bgra[offset + 1],
-        bgra[offset + 2],
-        bgra[offset + 3],
+        rgba[offset],
+        rgba[offset + 1],
+        rgba[offset + 2],
+        rgba[offset + 3],
     ]
 }
 
-/// 统计非白像素数量（BGRA8，逐像素检查颜色通道）。
-fn count_non_white_pixels(bgra: &[u8]) -> usize {
+/// 统计非白像素数量（RGBA8，逐像素检查颜色通道）。
+fn count_non_white_pixels(rgba: &[u8]) -> usize {
     let mut count = 0;
     let mut index = 0;
 
-    while index + 3 < bgra.len() {
-        if bgra[index] < 200 || bgra[index + 1] < 200 || bgra[index + 2] < 200 {
+    while index + 3 < rgba.len() {
+        if rgba[index] < 200 || rgba[index + 1] < 200 || rgba[index + 2] < 200 {
             count += 1;
         }
 
@@ -249,13 +249,13 @@ fn engine_renders_thumbnail_with_page_aspect_ratio() {
                     page,
                     width,
                     height,
-                    bgra,
+                    rgba,
                 } => {
                     assert_eq!(page, 0);
                     assert_eq!(width, 204);
                     // 612x792 的页面按宽度 204 缩放后高度应为 264。
                     assert_eq!(height, 264);
-                    assert_eq!(bgra.len(), (width * height * 4) as usize);
+                    assert_eq!(rgba.len(), (width * height * 4) as usize);
                     return;
                 }
                 Event::Failed { message, .. } => panic!("缩略图渲染失败: {message}"),

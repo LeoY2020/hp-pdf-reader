@@ -1,8 +1,10 @@
 //! 纹理四边形绘制 + 纹理仓库（按字节预算做 LRU 淘汰）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use crossbeam_channel::{unbounded, Receiver, Sender, TryRecvError};
 use wgpu::util::DeviceExt;
 
 use super::{InstanceBuffer, ScreenUniform};
@@ -116,6 +118,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 const MAX_TEXTURE_DIM: u32 = 16_384;
 /// 单张纹理的最大像素数（约 256 MiB 的 RGBA 数据）。
 const MAX_TEXTURE_PIXELS: u64 = 64 * 1024 * 1024;
+/// 纹理拷贝要求的每行字节对齐（wgpu 规定 `COPY_BYTES_PER_ROW_ALIGNMENT`）。
+const ROW_ALIGN: usize = 256;
+
+/// 上传目标：把它分派回页面视图或缩略图侧栏。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadTarget {
+    Page(usize),
+    Thumb(usize),
+}
+
+/// 一次上传完成的通知：句柄已经可以用于绘制。
+#[derive(Clone, Copy, Debug)]
+pub struct CompletedUpload {
+    pub target: UploadTarget,
+    pub handle: TextureHandle,
+    pub width: u32,
+}
+
+/// 上传线程的作业：像素已由 worker 线程转成 RGBA8。
+struct UploadJob {
+    target: UploadTarget,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// 上传线程的产物：纹理与绑定组都已就绪，主线程只需登记句柄。
+struct PreparedUpload {
+    target: UploadTarget,
+    width: u32,
+    entry: TextureEntry,
+}
+
+/// 上传线程句柄。
+struct Uploader {
+    jobs: Sender<UploadJob>,
+    done: Receiver<PreparedUpload>,
+}
 
 /// 一张已上传的纹理。
 pub struct TextureEntry {
@@ -135,9 +175,182 @@ impl TextureEntry {
     fn bind_group(&self) -> &wgpu::BindGroup {
         &self.bind_group
     }
+
+    /// 尺寸与数据长度校验：不合法直接拒绝，避免越界读取或分配超大纹理。
+    fn validate(width: u32, height: u32, len: usize) -> bool {
+        if width == 0 || height == 0 {
+            log::warn!("纹理尺寸为空，已拒绝上传：{width}×{height}");
+            return false;
+        }
+        if width > MAX_TEXTURE_DIM
+            || height > MAX_TEXTURE_DIM
+            || u64::from(width) * u64::from(height) > MAX_TEXTURE_PIXELS
+        {
+            log::warn!("纹理尺寸超限，已拒绝上传：{width}×{height}");
+            return false;
+        }
+        let expected = width as usize * 4 * height as usize;
+        if len < expected {
+            log::warn!("纹理上传数据不足：期望 {expected} 字节，实际 {len}");
+            return false;
+        }
+        true
+    }
+
+    /// 创建纹理、上传像素并建立绑定组。
+    ///
+    /// 可以在任意线程调用（`Device` / `Queue` 内部同步）。
+    fn create(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<Self> {
+        let (pixels, stride) = align_rows(rgba, width, height);
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride as u32),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("image texture bind group"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+
+        Some(Self {
+            width,
+            height,
+            bytes: stride * height as usize,
+            _texture: texture,
+            bind_group,
+            last_used: 0,
+        })
+    }
 }
 
-/// 纹理仓库：BGRA8 上传、句柄管理、按字节预算 LRU 淘汰。
+/// 把 RGBA8 行补齐到 256 字节对齐，返回（像素, 每行字节数）。
+///
+/// 行宽本身已对齐时零拷贝借用，否则按行 `copy_from_slice`，不再逐像素处理。
+fn align_rows(rgba: &[u8], width: u32, height: u32) -> (Cow<'_, [u8]>, usize) {
+    let row = width as usize * 4;
+    let stride = (row + ROW_ALIGN - 1) & !(ROW_ALIGN - 1);
+    if stride == row {
+        return (Cow::Borrowed(rgba), row);
+    }
+    let mut pixels = vec![0u8; stride * height as usize];
+    for y in 0..height as usize {
+        let src = &rgba[y * row..(y + 1) * row];
+        let dst = &mut pixels[y * stride..y * stride + row];
+        dst.copy_from_slice(src);
+    }
+    (Cow::Owned(pixels), stride)
+}
+
+/// 上传线程主循环：建纹理 → 写像素 → 建绑定组，然后把结果送回主线程。
+fn run_uploader(
+    jobs: Receiver<UploadJob>,
+    done: Sender<PreparedUpload>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+) {
+    while let Ok(job) = jobs.recv() {
+        let Some(entry) = TextureEntry::create(
+            &device, &queue, &layout, &sampler, job.width, job.height, &job.rgba,
+        ) else {
+            continue;
+        };
+        if done
+            .send(PreparedUpload {
+                target: job.target,
+                width: job.width,
+                entry,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+    log::debug!("纹理上传线程退出");
+}
+
+/// 启动纹理上传线程；失败时返回 `None`，调用方退化为同步上传。
+fn spawn_uploader(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> Option<Uploader> {
+    let (job_tx, job_rx) = unbounded();
+    let (done_tx, done_rx) = unbounded();
+    let device = device.clone();
+    let queue = queue.clone();
+    let layout = layout.clone();
+    let sampler = sampler.clone();
+    let spawned = std::thread::Builder::new()
+        .name("gpu-texture-upload".to_string())
+        .spawn(move || run_uploader(job_rx, done_tx, device, queue, layout, sampler));
+    match spawned {
+        Ok(_) => Some(Uploader {
+            jobs: job_tx,
+            done: done_rx,
+        }),
+        Err(err) => {
+            log::warn!("无法创建纹理上传线程，改在主线程上传：{err}");
+            None
+        }
+    }
+}
+
+/// 纹理仓库：RGBA8 上传、句柄管理、按字节预算 LRU 淘汰。
+///
+/// 纹理的创建与像素拷贝默认在专用上传线程完成，主线程只负责登记句柄，
+/// 从而把每页数 MB 的 `write_texture` 拷贝移出 UI 线程。
 pub struct TextureStore {
     entries: HashMap<TextureHandle, TextureEntry>,
     sampler: wgpu::Sampler,
@@ -146,10 +359,15 @@ pub struct TextureStore {
     used_bytes: usize,
     next_id: u32,
     clock: u64,
+    uploader: Option<Uploader>,
+    /// 已提交但尚未收取的上传数量。
+    inflight: usize,
+    /// 同步上传（或线程关闭后的回退）产生的结果。
+    completed: Vec<CompletedUpload>,
 }
 
 impl TextureStore {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("image texture layout"),
             entries: &[
@@ -181,6 +399,9 @@ impl TextureStore {
             mipmap_filter: wgpu::MipmapFilterMode::Nearest,
             ..Default::default()
         });
+        // 专用上传线程：把建纹理与像素拷贝移出 UI 线程。失败时退化为同步上传。
+        let uploader = spawn_uploader(device, queue, &layout, &sampler);
+
         Self {
             entries: HashMap::new(),
             sampler,
@@ -190,6 +411,9 @@ impl TextureStore {
             used_bytes: 0,
             next_id: 1,
             clock: 0,
+            uploader,
+            inflight: 0,
+            completed: Vec::new(),
         }
     }
 
@@ -219,118 +443,133 @@ impl TextureStore {
         self.entries.is_empty()
     }
 
-    /// 上传 BGRA8 像素（PDFium 输出顺序），内部转成 `Rgba8UnormSrgb` 保证颜色空间正确。
-    pub fn upload(
+    /// 提交一次 RGBA8 上传（页面或缩略图）。
+    ///
+    /// 像素已是 RGBA8 且由调用方移交所有权，投递给上传线程后立即返回；
+    /// 结果通过 [`Self::poll_uploads`] 取回。上传线程不可用时退化为同步上传。
+    pub fn enqueue_upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        target: UploadTarget,
         width: u32,
         height: u32,
-        bgra: &[u8],
-    ) -> Option<TextureHandle> {
-        if width == 0 || height == 0 {
-            return None;
+        rgba: Vec<u8>,
+    ) -> bool {
+        if !TextureEntry::validate(width, height, rgba.len()) {
+            return false;
         }
-        // 尺寸上限：像素数与边长双重限制，配合数据长度校验防止越界读取。
-        if width > MAX_TEXTURE_DIM
-            || height > MAX_TEXTURE_DIM
-            || u64::from(width) * u64::from(height) > MAX_TEXTURE_PIXELS
-        {
-            log::warn!("纹理尺寸超限，已拒绝上传：{width}×{height}");
-            return None;
-        }
-        let src_stride = width as usize * 4;
-        let expected = src_stride * height as usize;
-        if bgra.len() < expected {
-            log::warn!(
-                "纹理上传数据不足：期望 {expected} 字节，实际 {}",
-                bgra.len()
-            );
-            return None;
-        }
+        let job = UploadJob {
+            target,
+            width,
+            height,
+            rgba,
+        };
 
-        // 复制缓冲区 → 纹理要求每行 256 字节对齐，先补齐再上传，避免画面抖动/错行。
-        let padded_stride = (src_stride + 255) & !255;
-        let mut pixels = vec![0u8; padded_stride * height as usize];
-        for y in 0..height as usize {
-            let src = &bgra[y * src_stride..(y + 1) * src_stride];
-            let dst = &mut pixels[y * padded_stride..y * padded_stride + src_stride];
-            for x in 0..width as usize {
-                dst[x * 4] = src[x * 4 + 2]; // R
-                dst[x * 4 + 1] = src[x * 4 + 1]; // G
-                dst[x * 4 + 2] = src[x * 4]; // B
-                dst[x * 4 + 3] = src[x * 4 + 3]; // A
+        if let Some(uploader) = self.uploader.take() {
+            match uploader.jobs.send(job) {
+                Ok(()) => {
+                    self.uploader = Some(uploader);
+                    self.inflight += 1;
+                    return true;
+                }
+                Err(err) => {
+                    log::warn!("纹理上传线程已停止，回退到主线程上传：{err}");
+                    return self.upload_blocking(device, queue, err.into_inner());
+                }
+            }
+        }
+        self.upload_blocking(device, queue, job)
+    }
+
+    /// 在调用线程直接完成上传，并把结果放入完成队列。
+    fn upload_blocking(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        job: UploadJob,
+    ) -> bool {
+        let Some(entry) = TextureEntry::create(
+            device,
+            queue,
+            &self.layout,
+            &self.sampler,
+            job.width,
+            job.height,
+            &job.rgba,
+        ) else {
+            return false;
+        };
+        let handle = self.insert(entry);
+        self.completed.push(CompletedUpload {
+            target: job.target,
+            handle,
+            width: job.width,
+        });
+        true
+    }
+
+    /// 收取已完成的纹理上传（每帧调用一次），返回可以绘制的新句柄。
+    pub fn poll_uploads(&mut self) -> Vec<CompletedUpload> {
+        let mut ready = Vec::new();
+        if let Some(uploader) = self.uploader.take() {
+            let mut connected = true;
+            loop {
+                match uploader.done.try_recv() {
+                    Ok(prepared) => ready.push(prepared),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        connected = false;
+                        break;
+                    }
+                }
+            }
+            if connected {
+                self.uploader = Some(uploader);
+            } else {
+                log::warn!("纹理上传线程已退出，后续上传改在主线程完成");
+                self.inflight = 0;
             }
         }
 
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("image texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &pixels,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_stride as u32),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
+        for prepared in ready {
+            self.inflight = self.inflight.saturating_sub(1);
+            let handle = self.insert(prepared.entry);
+            self.completed.push(CompletedUpload {
+                target: prepared.target,
+                handle,
+                width: prepared.width,
+            });
+        }
+        std::mem::take(&mut self.completed)
+    }
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("image texture bind group"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
+    /// 已提交但尚未完成的上传数量（用于判断是否还需要继续轮询）。
+    pub fn uploads_in_flight(&self) -> usize {
+        self.inflight
+    }
 
+    /// 丢弃所有未完成的异步上传，并换一条新的上传线程。
+    ///
+    /// 换文档时必须调用：否则旧文档的位图会在稍后落到新文档的同号页面上。
+    pub fn discard_uploads(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        // 丢弃旧句柄即关闭两条通道：线程处理完当前作业后自行退出。
+        self.uploader = None;
+        self.inflight = 0;
+        self.completed.clear();
+        self.uploader = spawn_uploader(device, queue, &self.layout, &self.sampler);
+    }
+
+    /// 登记一张已建好的纹理，分配句柄并按预算淘汰。
+    fn insert(&mut self, mut entry: TextureEntry) -> TextureHandle {
         let handle = TextureHandle(self.next_id);
         self.next_id += 1;
         self.clock += 1;
-        let bytes = padded_stride * height as usize;
-        self.used_bytes += bytes;
-        self.entries.insert(
-            handle,
-            TextureEntry {
-                width,
-                height,
-                bytes,
-                _texture: texture,
-                bind_group,
-                last_used: self.clock,
-            },
-        );
+        entry.last_used = self.clock;
+        self.used_bytes += entry.bytes;
+        self.entries.insert(handle, entry);
         self.evict();
-        Some(handle)
+        handle
     }
 
     pub fn remove(&mut self, handle: TextureHandle) -> bool {
@@ -527,5 +766,47 @@ impl ImageRenderer {
             pass.set_vertex_buffer(1, buffer.slice(..));
             pass.draw(0..6, 0..count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn align_rows_pads_unaligned_rows() {
+        // 宽 3 → 每行 12 字节，需要补齐到 256。
+        let rgba: Vec<u8> = (0..3 * 2 * 4).map(|v| v as u8).collect();
+        let (pixels, stride) = align_rows(&rgba, 3, 2);
+        assert_eq!(stride, ROW_ALIGN);
+        assert_eq!(pixels.len(), ROW_ALIGN * 2);
+        for y in 0..2 {
+            assert_eq!(
+                &pixels[y * stride..y * stride + 12],
+                &rgba[y * 12..(y + 1) * 12]
+            );
+        }
+    }
+
+    #[test]
+    fn align_rows_borrows_aligned_rows() {
+        // 宽 64 → 每行正好 256 字节，无需复制。
+        let rgba = vec![7u8; 64 * 4 * 3];
+        let (pixels, stride) = align_rows(&rgba, 64, 3);
+        assert_eq!(stride, ROW_ALIGN);
+        assert!(matches!(pixels, Cow::Borrowed(_)));
+        assert_eq!(pixels.len(), rgba.len());
+    }
+
+    #[test]
+    fn validate_rejects_bad_sizes() {
+        assert!(!TextureEntry::validate(0, 10, 40));
+        assert!(!TextureEntry::validate(10, 10, 399));
+        assert!(TextureEntry::validate(10, 10, 400));
+        assert!(!TextureEntry::validate(
+            MAX_TEXTURE_DIM + 1,
+            1,
+            64 * 1024 * 1024
+        ));
     }
 }

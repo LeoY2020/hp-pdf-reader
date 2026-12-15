@@ -17,7 +17,7 @@ use crate::{PageSize, PdfError, Result};
 /// 同时工作的渲染线程上限，避免超出 UI 需要造成过度订阅。
 const MAX_THREADS: usize = 16;
 
-/// 单个渲染任务允许的最大像素数（对应约 256 MB 的 BGRA 缓冲）。
+/// 单个渲染任务允许的最大像素数（对应约 256 MB 的 RGBA 缓冲）。
 const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 /// 每个 worker 的渲染去重缓存容量。
@@ -25,19 +25,21 @@ const RENDER_CACHE_CAPACITY: usize = 256;
 
 /// 引擎回传给 UI 的事件。
 pub enum Event {
-    /// 页面位图渲染完成，`bgra` 为直通 alpha 的 BGRA8 数据，长度 = width * height * 4。
+    /// 页面位图渲染完成，`rgba` 为直通 alpha 的 RGBA8 数据，长度 = width * height * 4。
+    ///
+    /// 通道顺序在 worker 线程内就已完成转换，UI 线程可以直接上传显存。
     PageRendered {
         page: usize,
         width: u32,
         height: u32,
-        bgra: Vec<u8>,
+        rgba: Vec<u8>,
     },
-    /// 缩略图渲染完成。
+    /// 缩略图渲染完成（同样是 RGBA8）。
     ThumbRendered {
         page: usize,
         width: u32,
         height: u32,
-        bgra: Vec<u8>,
+        rgba: Vec<u8>,
     },
     /// 文本层提取完成。
     TextExtracted { page: usize, text: Arc<PageText> },
@@ -322,7 +324,7 @@ impl Worker {
         }
 
         match self.render_impl(page, width, height) {
-            Ok((rendered_w, rendered_h, bgra)) => {
+            Ok((rendered_w, rendered_h, rgba)) => {
                 self.rendered.put(key, ());
 
                 let event = if thumb {
@@ -330,14 +332,14 @@ impl Worker {
                         page,
                         width: rendered_w,
                         height: rendered_h,
-                        bgra,
+                        rgba,
                     }
                 } else {
                     Event::PageRendered {
                         page,
                         width: rendered_w,
                         height: rendered_h,
-                        bgra,
+                        rgba,
                     }
                 };
 
@@ -387,6 +389,9 @@ impl Worker {
             page.render_into_bitmap_with_config(&mut bitmap, &render_config(width, height))
                 .map_err(|err| PdfError::RenderFailed(err.to_string()))?;
         }
+
+        // 在这里（worker 线程）就地完成 BGRA → RGBA，避免 UI 线程逐像素转换造成卡顿。
+        bgra_to_rgba_in_place(&mut buffer);
 
         log::debug!(
             "渲染第 {page_index} 页 {width}x{height} 用时 {:?}",
@@ -465,6 +470,17 @@ impl Worker {
     }
 }
 
+/// 把 BGRA8 像素就地转成 RGBA8：逐像素交换首尾通道。
+///
+/// 长度不是 4 的倍数时忽略末尾残余字节，保证不会越界。
+fn bgra_to_rgba_in_place(pixels: &mut [u8]) {
+    let mut index = 0;
+    while index + 4 <= pixels.len() {
+        pixels.swap(index, index + 2);
+        index += 4;
+    }
+}
+
 /// 统一的渲染配置：BGRA8、白底、开启文本/图像/路径抗锯齿。
 fn render_config(width: u32, height: u32) -> PdfRenderConfig {
     PdfRenderConfig::new()
@@ -492,5 +508,18 @@ mod tests {
         assert_send_sync::<Engine>();
         // 事件同样要能跨线程传递。
         assert_send_sync::<Event>();
+    }
+
+    #[test]
+    fn bgra_is_converted_in_place() {
+        // 两个像素：B=1,G=2,R=3,A=4 → R=3,G=2,B=1,A=4。
+        let mut pixels = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        bgra_to_rgba_in_place(&mut pixels);
+        assert_eq!(pixels, vec![3, 2, 1, 4, 7, 6, 5, 8]);
+
+        // 末尾残余字节保持不动（不会 panic）。
+        let mut odd = vec![1u8, 2, 3, 4, 9, 9];
+        bgra_to_rgba_in_place(&mut odd);
+        assert_eq!(odd, vec![3, 2, 1, 4, 9, 9]);
     }
 }

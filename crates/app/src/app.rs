@@ -17,7 +17,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::Theme as SystemTheme;
 
 use crate::cli::{self, Cli};
-use crate::gpu::{Align, GpuContext, Rect, Renderer, TextureHandle};
+use crate::gpu::{Align, GpuContext, Rect, Renderer, TextureHandle, UploadTarget};
 use crate::settings::{self, ColorMode, RenderMode, Settings};
 use crate::single_instance::{self, ForwardRequest, Role};
 use crate::ui::commandbar::{self, CommandBar, CommandBarAction, CommandBarState};
@@ -38,10 +38,9 @@ use crate::win::{self, TitlebarCommand, TitlebarHit, WindowShell};
 const WORKER_THREADS: usize = 4;
 /// 页面纹理缓存预算。
 const TEXTURE_BUDGET: usize = 256 * 1024 * 1024;
-/// 单帧最多上传的页面纹理张数（大页面单独限流到 1 张）。
-const MAX_UPLOADS_PER_FRAME: usize = 2;
-/// 超过该像素数的页面单帧只上传一张，避免卡顿。
-const BIG_PAGE_PIXELS: u64 = 6_000_000;
+/// 单帧最多提交的纹理上传字节数：按字节限流，避免大页面挤占主线程与显存带宽
+/// （每帧至少放行一张，防止队列被单张大页面长期堵死）。
+const UPLOAD_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 /// 事件队列上限。
 const MAX_QUEUED_EVENTS: usize = 64;
 /// 内容区四周留白（DIP），用于空状态与提示条。
@@ -476,6 +475,10 @@ impl App {
         let stale = self.sidebar.set_pages(&info.pages);
         self.release(stale);
         self.events.clear();
+        // 换文档：丢弃旧文档尚未完成的纹理上传，避免旧位图落到新文档页面上。
+        if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
+            renderer.discard_uploads(gpu);
+        }
         // 换文档：文本层、选区与搜索结果全部失效。
         self.texts.clear();
         self.selection.clear();
@@ -609,24 +612,21 @@ impl App {
         }
     }
 
-    /// 处理队列中的事件；页面纹理上传受每帧预算限制。返回本帧上传张数。
+    /// 处理队列中的事件；页面纹理上传受每帧字节预算限制。返回本帧提交的上传数。
     fn process_events(&mut self, now: Instant) -> usize {
-        let mut uploaded = 0usize;
+        let mut submitted = 0usize;
+        let mut bytes = 0usize;
         while let Some(event) = self.events.front() {
-            let is_page = matches!(event, Event::PageRendered { .. });
-            if is_page {
-                let big = matches!(
-                    event,
-                    Event::PageRendered {
-                        width,
-                        height,
-                        ..
-                    } if u64::from(*width) * u64::from(*height) > BIG_PAGE_PIXELS
-                );
-                let budget = if big { 1 } else { MAX_UPLOADS_PER_FRAME };
-                if uploaded >= budget {
-                    break;
+            let cost = match event {
+                Event::PageRendered { width, height, .. }
+                | Event::ThumbRendered { width, height, .. } => {
+                    *width as usize * 4 * *height as usize
                 }
+                _ => 0,
+            };
+            // 每帧至少放行一张，避免大页面把队列永久堵住。
+            if submitted > 0 && bytes + cost > UPLOAD_BYTES_PER_FRAME {
+                break;
             }
             let Some(event) = self.events.pop_front() else {
                 break;
@@ -636,19 +636,17 @@ impl App {
                     page,
                     width,
                     height,
-                    bgra,
+                    rgba,
                 } => {
                     let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut())
                     else {
                         continue;
                     };
-                    let Some(handle) = renderer.upload_bgra(gpu, width, height, &bgra) else {
+                    if !renderer.upload_rgba(gpu, UploadTarget::Page(page), width, height, rgba) {
                         continue;
-                    };
-                    if let Some(stale) = self.view.on_page_texture(page, handle, width) {
-                        renderer.textures_mut().remove(stale);
                     }
-                    uploaded += 1;
+                    submitted += 1;
+                    bytes += cost;
                     let elapsed = self
                         .doc
                         .as_mut()
@@ -663,18 +661,17 @@ impl App {
                     page,
                     width,
                     height,
-                    bgra,
+                    rgba,
                 } => {
                     let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut())
                     else {
                         continue;
                     };
-                    let Some(handle) = renderer.upload_bgra(gpu, width, height, &bgra) else {
+                    if !renderer.upload_rgba(gpu, UploadTarget::Thumb(page), width, height, rgba) {
                         continue;
-                    };
-                    if let Some(stale) = self.sidebar.on_thumb(page, handle, width) {
-                        renderer.textures_mut().remove(stale);
                     }
+                    submitted += 1;
+                    bytes += cost;
                 }
                 Event::TextExtracted { page, text } => {
                     // 文本到达：缓存后让搜索按需重算（幂等）。
@@ -691,7 +688,31 @@ impl App {
                 }
             }
         }
-        uploaded
+        submitted
+    }
+
+    /// 收取上传线程完成的纹理，更新页面 / 缩略图句柄。返回应用的数量。
+    fn apply_uploads(&mut self) -> usize {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return 0;
+        };
+        let done = renderer.poll_uploads();
+        let mut applied = 0;
+        for upload in done {
+            let stale = match upload.target {
+                UploadTarget::Page(page) => {
+                    self.view.on_page_texture(page, upload.handle, upload.width)
+                }
+                UploadTarget::Thumb(page) => {
+                    self.sidebar.on_thumb(page, upload.handle, upload.width)
+                }
+            };
+            if let Some(handle) = stale {
+                renderer.textures_mut().remove(handle);
+            }
+            applied += 1;
+        }
+        applied
     }
 
     /// 按当前布局与缩放向引擎发出页面 / 缩略图请求。
@@ -951,10 +972,15 @@ impl App {
         );
         self.view.set_viewport(content, scale);
 
-        // 2) 吸收渲染结果（受每帧上传预算限制）。
+        // 2) 吸收渲染结果（受每帧字节预算限制），再收取上传线程完成的纹理。
         self.drain_events();
-        let uploaded = self.process_events(now);
-        let backlog = !self.events.is_empty();
+        let submitted = self.process_events(now);
+        let uploaded = self.apply_uploads();
+        let uploads_pending = self
+            .renderer
+            .as_ref()
+            .is_some_and(|renderer| renderer.textures().uploads_in_flight() > 0);
+        let backlog = !self.events.is_empty() || uploads_pending || submitted > 0;
 
         // 3) 推进动画；分辨率等级变化时递增 epoch，让 worker 丢弃过期请求。
         let animating_view = self.view.update(dt, now);

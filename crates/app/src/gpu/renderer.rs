@@ -5,7 +5,9 @@ use std::sync::Arc;
 use anyhow::Result;
 use winit::window::Window;
 
-use super::images::{ImageInstance, ImageRenderer, TextureHandle, TextureStore};
+use super::images::{
+    CompletedUpload, ImageInstance, ImageRenderer, TextureHandle, TextureStore, UploadTarget,
+};
 use super::shapes::{RectInstance, ShadowInstance, ShapeRenderer};
 use super::text::TextSystem;
 use super::{GpuContext, ScreenUniform};
@@ -69,7 +71,7 @@ impl Renderer {
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         let screen = ScreenUniform::new(&ctx.device);
         let shapes = ShapeRenderer::new(&ctx.device, &screen, ctx.format);
-        let textures = TextureStore::new(&ctx.device);
+        let textures = TextureStore::new(&ctx.device, &ctx.queue);
         let images = ImageRenderer::new(&ctx.device, &screen, &textures, ctx.format);
         let text = TextSystem::new(&ctx.device, &ctx.queue, ctx.format);
         Ok(Self {
@@ -96,16 +98,29 @@ impl Renderer {
         self.text.warm_up(scale);
     }
 
-    /// 上传一张 BGRA8 图片，返回句柄。
-    pub fn upload_bgra(
+    /// 提交一张 RGBA8 图片的上传（页面位图 / 缩略图）。
+    ///
+    /// 实际拷贝在专用上传线程完成，结果通过 [`Renderer::poll_uploads`] 取回。
+    pub fn upload_rgba(
         &mut self,
         ctx: &GpuContext,
+        target: UploadTarget,
         width: u32,
         height: u32,
-        bgra: &[u8],
-    ) -> Option<TextureHandle> {
+        rgba: Vec<u8>,
+    ) -> bool {
         self.textures
-            .upload(&ctx.device, &ctx.queue, width, height, bgra)
+            .enqueue_upload(&ctx.device, &ctx.queue, target, width, height, rgba)
+    }
+
+    /// 收取上传完成的通知（每帧一次）。
+    pub fn poll_uploads(&mut self) -> Vec<CompletedUpload> {
+        self.textures.poll_uploads()
+    }
+
+    /// 丢弃所有未完成的异步上传（换文档时调用）。
+    pub fn discard_uploads(&mut self, ctx: &GpuContext) {
+        self.textures.discard_uploads(&ctx.device, &ctx.queue);
     }
 
     /// 开始新一帧：更新屏幕尺寸、清空绘制命令。

@@ -5,7 +5,7 @@ pub mod renderer;
 pub mod shapes;
 pub mod text;
 
-pub use images::TextureHandle;
+pub use images::{TextureHandle, UploadTarget};
 pub use renderer::{Align, Rect, Renderer};
 
 use std::sync::Arc;
