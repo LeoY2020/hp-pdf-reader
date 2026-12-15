@@ -236,11 +236,17 @@ impl TextSystem {
                 .rect
                 .y
                 .max(draw.rect.y + (draw.rect.h - entry.height) * 0.5);
+            // 裁剪框按「盒子」与「实际字形范围」的并集再放宽 6px：
+            // 行高（line_height）通常小于 ascent+descent，只用盒子会让贴边的文字被切掉底部。
+            let text_bottom = top + entry.height + 6.0;
             let bounds = TextBounds {
                 left: draw.rect.x.floor() as i32 - 1,
-                top: draw.rect.y.floor() as i32 - 4,
+                top: draw.rect.y.floor() as i32 - 6,
                 right: (draw.rect.x + draw.rect.w).ceil() as i32 + 1,
-                bottom: (draw.rect.y + draw.rect.h).ceil() as i32 + 4,
+                bottom: (draw.rect.y + draw.rect.h)
+                    .max(text_bottom)
+                    .ceil() as i32
+                    + 6,
             };
             areas.push(TextArea {
                 buffer: &entry.buffer,

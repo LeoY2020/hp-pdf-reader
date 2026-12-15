@@ -299,7 +299,8 @@ impl App {
     fn open_document(&mut self, path: PathBuf, page: usize) -> Result<()> {
         let bytes =
             std::fs::read(&path).with_context(|| format!("无法读取文件：{}", path.display()))?;
-        let (engine, info) = Engine::open(Arc::new(bytes), WORKER_THREADS)?;
+        let (engine, info) = Engine::open(Arc::new(bytes), WORKER_THREADS)
+            .map_err(|err| anyhow!("{}", friendly_pdf_error(&err)))?;
         if info.pages.is_empty() {
             return Err(anyhow!("文档没有任何页面：{}", path.display()));
         }
@@ -1568,6 +1569,26 @@ fn draw_titlebar(
             theme.text_primary
         };
         ui.renderer.draw_icon(glyph, button, ui.px(10.0), color);
+    }
+}
+
+/// 把引擎错误转换成面向用户的中文提示（不暴露内部类型名）。
+fn friendly_pdf_error(err: &pdfcore::PdfError) -> String {
+    use pdfcore::PdfError;
+    match err {
+        PdfError::PdfiumUnavailable(_) => {
+            "缺少 PDF 渲染组件（pdfium.dll），请重新安装应用".to_owned()
+        }
+        PdfError::OpenFailed(detail) => {
+            if detail.contains("FormatError") || detail.contains("FileError") {
+                "文件格式无效或已损坏，无法打开".to_owned()
+            } else {
+                format!("无法打开文档：{detail}")
+            }
+        }
+        PdfError::Encrypted => "该文档已加密，当前版本暂不支持打开".to_owned(),
+        PdfError::PageOutOfRange(index) => format!("页面索引越界：{index}"),
+        PdfError::RenderFailed(detail) => format!("页面渲染失败：{detail}"),
     }
 }
 
