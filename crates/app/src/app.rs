@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use pdfcore::{Engine, Event};
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, Touch, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::Theme as SystemTheme;
@@ -219,6 +221,10 @@ struct App {
     state_saved: bool,
     /// 中键拖动时上一次光标 y（DIP）。
     drag_y: Option<f32>,
+    /// 当前活动触摸点 id（多点触控只跟第一根手指，其余忽略）。
+    touch_id: Option<u64>,
+    /// 触摸拖动滚动时上一次光标 y（DIP）；`None` 表示本次触摸不滚动内容。
+    touch_pan: Option<f32>,
     /// 用户设置（持久化到 `%APPDATA%\HpPdfReader\settings.json`）。
     settings: Settings,
     /// 设置浮层。
@@ -266,6 +272,8 @@ impl App {
             drag_hover: None,
             state_saved: false,
             drag_y: None,
+            touch_id: None,
+            touch_pan: None,
             settings,
             panel,
             display: None,
@@ -587,8 +595,16 @@ impl App {
 
     /// 切换全屏（F11）：隐藏标题栏，命令栏保留。
     fn toggle_fullscreen(&mut self) {
-        if let Some(shell) = self.shell.as_mut() {
-            shell.toggle_fullscreen();
+        let Some(shell) = self.shell.as_mut() else {
+            return;
+        };
+        shell.toggle_fullscreen();
+        // 进入 / 退出全屏后客户区尺寸变化：Surface 跟着重配一次，
+        // 即使系统的 Resized 事件晚到或丢失，也不会出现画面拉伸 / 卡在旧尺寸。
+        let size = shell.window.inner_size();
+        shell.size = size;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.resize(size.width, size.height);
         }
         self.request_redraw();
     }
@@ -1083,6 +1099,7 @@ impl App {
                 has_doc,
                 search_hits,
                 settings_open,
+                fullscreen,
                 window: window_rect,
             };
             let events = self.commandbar.show(&mut ui, layout.commandbar, &bar_state);
@@ -1235,6 +1252,7 @@ impl App {
             CommandBarAction::FitWidth => self.view.set_zoom_mode(ZoomMode::FitWidth),
             CommandBarAction::FitPage => self.view.set_zoom_mode(ZoomMode::FitPage),
             CommandBarAction::OpenSettings => self.toggle_settings_panel(),
+            CommandBarAction::ToggleFullscreen => self.toggle_fullscreen(),
         }
     }
 
@@ -1365,7 +1383,14 @@ impl App {
 
         // 滚动 / 翻页全部走视图的同一条动画路径。
         match &event.logical_key {
-            Key::Named(NamedKey::Escape) => return true,
+            // Esc：全屏时先退出全屏（全屏下标题栏被隐藏，键盘是最后一道出口）。
+            Key::Named(NamedKey::Escape) => {
+                if self.shell.as_ref().is_some_and(|shell| shell.fullscreen) {
+                    self.toggle_fullscreen();
+                    return false;
+                }
+                return true;
+            }
             // F11：切换全屏（隐藏标题栏，命令栏保留）。
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
             Key::Named(NamedKey::PageDown) | Key::Named(NamedKey::Space) => {
@@ -1447,11 +1472,29 @@ impl App {
             .shell
             .as_mut()
             .and_then(|shell| shell.mouse_input(state, button));
+        if self.apply_titlebar_command(command, true, event_loop) {
+            return;
+        }
+        self.request_redraw();
+    }
+
+    /// 执行标题栏命令；返回是否需要退出程序。
+    ///
+    /// `allow_drag` 为假时（触摸输入）不进入系统拖动循环：手指按下标题栏拖动区
+    /// 只记录一次按下，避免把触摸卡在窗口拖动里。
+    fn apply_titlebar_command(
+        &mut self,
+        command: Option<TitlebarCommand>,
+        allow_drag: bool,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
         match command {
             Some(TitlebarCommand::Drag) => {
-                if let Some(shell) = &self.shell {
-                    if let Err(err) = shell.window.drag_window() {
-                        log::warn!("拖动窗口失败：{err}");
+                if allow_drag {
+                    if let Some(shell) = &self.shell {
+                        if let Err(err) = shell.window.drag_window() {
+                            log::warn!("拖动窗口失败：{err}");
+                        }
                     }
                 }
             }
@@ -1469,17 +1512,147 @@ impl App {
             Some(TitlebarCommand::Close) => {
                 self.save_window_state();
                 event_loop.exit();
-                return;
+                return true;
             }
             None => {}
         }
-        self.request_redraw();
+        false
     }
 
     /// 光标位置（DIP）。
     fn cursor_dip(&self) -> (f32, f32) {
         let scale = self.shell.as_ref().map(|shell| shell.scale).unwrap_or(1.0);
         (self.input.cursor.0 / scale, self.input.cursor.1 / scale)
+    }
+
+    /// 触屏事件。
+    ///
+    /// Windows 上触摸只会产生 `WindowEvent::Touch`（winit 处理了 WM_POINTER / WM_TOUCH，
+    /// 系统不再补发兼容鼠标消息），所以这里把触摸映射成「左键按下 + 单指拖动滚动」，
+    /// 否则纯触屏设备上点哪里都没有反应。
+    fn on_touch(&mut self, touch: Touch, event_loop: &ActiveEventLoop) {
+        let pos = (touch.location.x as f32, touch.location.y as f32);
+        match touch.phase {
+            TouchPhase::Started => {
+                if self.touch_id.is_some() {
+                    // 多点触控只跟第一根手指，其余手指忽略。
+                    return;
+                }
+                self.touch_id = Some(touch.id);
+                self.input.cursor = pos;
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.cursor_moved(pos);
+                    // 触摸不像鼠标点击那样把窗口带到前台：补一次焦点，
+                    // 否则全屏后窗口拿不到键盘事件，F11 / Esc 都失效。
+                    shell.window.focus_window();
+                }
+                self.touch_pressed(event_loop);
+            }
+            TouchPhase::Moved => {
+                if self.touch_id != Some(touch.id) {
+                    return;
+                }
+                self.input.cursor = pos;
+                if let Some(shell) = self.shell.as_mut() {
+                    shell.cursor_moved(pos);
+                }
+                self.touch_moved();
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                if self.touch_id != Some(touch.id) {
+                    return;
+                }
+                self.touch_id = None;
+                self.input.cursor = pos;
+                self.touch_released();
+            }
+        }
+    }
+
+    /// 触屏按下：等价于左键按下（按钮 / 标题栏可点），内容区改为单指拖动滚动。
+    fn touch_pressed(&mut self, event_loop: &ActiveEventLoop) {
+        self.input.down = true;
+        self.input.pressed = true;
+        self.touch_pan = None;
+
+        // 设置面板打开时点面板外：关闭面板并吞掉这次按下（与鼠标一致）。
+        if self.panel.is_open() {
+            let cursor = self.cursor_dip();
+            if !self.panel.contains(cursor) {
+                self.panel.close();
+                self.commandbar.blur_search();
+                self.input.down = false;
+                self.input.pressed = false;
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // 点到搜索框以外的区域时让搜索框失焦。
+        let cursor = self.input.cursor;
+        let search = self.commandbar.search_rect();
+        let scale = self.shell.as_ref().map(|shell| shell.scale).unwrap_or(1.0);
+        let inside_search = cursor.0 >= search.x * scale
+            && cursor.0 < search.right() * scale
+            && cursor.1 >= search.y * scale
+            && cursor.1 < search.bottom() * scale;
+        if !inside_search {
+            self.commandbar.blur_search();
+        }
+
+        // 标题栏：与鼠标同一条命中 / 命令路径（触摸不进入系统拖动循环）。
+        let hit = self
+            .shell
+            .as_ref()
+            .map(|shell| shell.hit(cursor))
+            .unwrap_or(TitlebarHit::None);
+        if hit != TitlebarHit::None {
+            let command = self
+                .shell
+                .as_mut()
+                .and_then(|shell| shell.mouse_input(ElementState::Pressed, MouseButton::Left));
+            self.apply_titlebar_command(command, false, event_loop);
+            self.request_redraw();
+            return;
+        }
+
+        // 内容区：单指拖动滚动（触摸不启动文本选择，避免滑动时误选中文字）。
+        let dip = self.cursor_dip();
+        let viewport = self.view.viewport();
+        if dip.0 >= viewport.x
+            && dip.0 < viewport.right()
+            && dip.1 >= viewport.y
+            && dip.1 < viewport.bottom()
+        {
+            self.touch_pan = Some(dip.1);
+        }
+        self.request_redraw();
+    }
+
+    /// 触屏拖动：内容跟随手指移动（与中键拖动同一条滚动路径）。
+    fn touch_moved(&mut self) {
+        let Some(last) = self.touch_pan else {
+            return;
+        };
+        let cursor = self.cursor_dip();
+        let dy = cursor.1 - last;
+        self.touch_pan = Some(cursor.1);
+        if dy != 0.0 {
+            self.view.drag_scroll(dy);
+            self.request_redraw();
+        }
+    }
+
+    /// 触屏抬起：复位左键状态，让命令栏 / 侧栏按钮能在本帧完成点击。
+    fn touch_released(&mut self) {
+        self.input.down = false;
+        self.input.released = true;
+        self.touch_pan = None;
+        self.selection.release();
+        if let Some(shell) = self.shell.as_mut() {
+            shell.mouse_input(ElementState::Released, MouseButton::Left);
+        }
+        self.request_redraw();
     }
 
     /// 滚轮：普通滚动内容区 / 侧栏，Ctrl+滚轮以光标为锚点缩放。
@@ -1628,6 +1801,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 self.on_mouse(state, button, event_loop);
             }
+            WindowEvent::Touch(touch) => self.on_touch(touch, event_loop),
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.modifiers = modifiers.state();
             }

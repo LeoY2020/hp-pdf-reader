@@ -237,6 +237,11 @@ impl IconButton {
         self.enabled = enabled;
     }
 
+    /// 每帧更新图标（例如全屏 / 退出全屏切换）。
+    pub fn set_glyph(&mut self, glyph: char) {
+        self.glyph = glyph;
+    }
+
     /// 选中态：常驻 hover 底色（用于侧栏切换等开关型按钮）。
     pub fn set_selected(&mut self, selected: bool) {
         self.selected = selected;

@@ -39,6 +39,8 @@ pub struct CommandBarState {
     pub search_hits: Option<(usize, usize)>,
     /// 设置面板是否展开（齿轮按钮常驻选中底）。
     pub settings_open: bool,
+    /// 是否处于全屏（命令栏在全屏下仍可见，退出按钮必须有）。
+    pub fullscreen: bool,
     /// 整窗矩形（DIP）：悬浮提示的可用范围。
     pub window: Rect,
 }
@@ -56,6 +58,8 @@ pub enum CommandBarAction {
     FitPage,
     /// 打开设置面板。
     OpenSettings,
+    /// 切换全屏（无键盘 / 无标题栏时也能进出全屏）。
+    ToggleFullscreen,
 }
 
 /// 一帧的交互结果。
@@ -80,6 +84,7 @@ pub struct CommandBar {
     hit_prev: IconButton,
     hit_next: IconButton,
     settings: IconButton,
+    fullscreen: IconButton,
     search: TextBox,
     tooltip: Tooltip,
     /// 搜索框在本帧的位置（DIP），用于点击外部失焦。
@@ -100,6 +105,7 @@ impl CommandBar {
             hit_prev: IconButton::new('\u{E70E}'),
             hit_next: IconButton::new('\u{E70D}'),
             settings: IconButton::new('\u{E713}'),
+            fullscreen: IconButton::new('\u{E740}'),
             search: TextBox::new("搜索 Ctrl+F").icon('\u{E721}'),
             tooltip: Tooltip::new(),
             search_rect: Rect::default(),
@@ -305,6 +311,29 @@ impl CommandBar {
         }
         if response.clicked {
             events.action = Some(CommandBarAction::OpenSettings);
+        }
+
+        // 全屏 / 退出全屏：全屏时标题栏被隐藏，这是触屏与鼠标唯一的退出入口。
+        let fullscreen_slot = Rect::new(right - BUTTON, button_y, BUTTON, BUTTON);
+        right = fullscreen_slot.x - GAP;
+        if state.fullscreen {
+            self.fullscreen.set_glyph('\u{E73F}');
+        } else {
+            self.fullscreen.set_glyph('\u{E740}');
+        }
+        let response = self.fullscreen.show(ui, fullscreen_slot);
+        if response.hovered {
+            tip = Some((
+                fullscreen_slot,
+                if state.fullscreen {
+                    "退出全屏 (F11 / Esc)"
+                } else {
+                    "全屏 (F11)"
+                },
+            ));
+        }
+        if response.clicked {
+            events.action = Some(CommandBarAction::ToggleFullscreen);
         }
 
         let search_rect = Rect::new(
